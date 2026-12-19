@@ -1,5 +1,6 @@
 export declare class NativeRunner {
   constructor(storeUri: string, configJson?: string | null);
+  static connect(storeUri: string, configJson?: string | null): Promise<NativeRunner>;
   startSession(runId: string): Promise<NativeSession>;
   fork(sourceRunId: string, optsJson: string): Promise<string>;
   signal(runId: string, signalName: string, payloadB64: string): Promise<void>;
@@ -8,7 +9,7 @@ export declare class NativeRunner {
   listDueRuns(limit?: number | null): Promise<string[]>;
   cancel(runId: string, reason?: string | null): Promise<void>;
   deleteRun(runId: string, force?: boolean | null): Promise<void>;
-  gcBlobs(): Promise<string>;
+  gcBlobs(minAgeMs?: number | null): Promise<string>;
 }
 
 export declare class NativeSession {
@@ -19,7 +20,7 @@ export declare class NativeSession {
     payloadB64: string,
     startedAtMs: number,
     attempt: number
-  ): Promise<void>;
+  ): Promise<string>;
   failStep(
     stepKey: string,
     errorCode: string,

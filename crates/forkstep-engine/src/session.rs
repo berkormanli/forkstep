@@ -275,6 +275,10 @@ impl<S: TapeStore> RunSession<S> {
         &*self.clock
     }
 
+    pub fn has_redaction(&self) -> bool {
+        self.config.redaction.is_some()
+    }
+
     pub fn record_metric(&mut self, key: impl Into<String>, value: f64) {
         self.pending_metrics.insert(key.into(), value);
     }
@@ -307,23 +311,31 @@ impl<S: TapeStore> RunSession<S> {
         Ok(())
     }
 
-    async fn store_payload(&self, step_key: &str, raw_bytes: Vec<u8>, nonce_seed: u64) -> Result<EventPayload> {
-        let mut processed = if let Some(policy) = &self.config.redaction {
+    async fn store_payload(
+        &self,
+        step_key: &str,
+        raw_bytes: Vec<u8>,
+        nonce_seed: u64,
+    ) -> Result<(EventPayload, Vec<u8>)> {
+        let effective = if let Some(policy) = &self.config.redaction {
             redact_payload_bytes(&raw_bytes, policy)
         } else {
             raw_bytes
         };
-        if let Some(keyring) = &self.config.encryption {
-            processed = encrypt_payload(keyring, &self.head.run_id, step_key, &processed, nonce_seed)?;
-        }
-        if processed.len() > self.config.inline_threshold_bytes {
+        let processed = if let Some(keyring) = &self.config.encryption {
+            encrypt_payload(keyring, &self.head.run_id, step_key, &effective, nonce_seed)?
+        } else {
+            effective.clone()
+        };
+        let payload = if processed.len() > self.config.inline_threshold_bytes {
             let (hash, compressed) = encode_blob(&processed)?;
             let raw_len = processed.len() as u64;
             self.store.put_blob(&hash, raw_len, compressed).await?;
-            Ok(EventPayload::BlobRef { hash, raw_len })
+            EventPayload::BlobRef { hash, raw_len }
         } else {
-            Ok(EventPayload::InlineCbor { bytes: processed })
-        }
+            EventPayload::InlineCbor { bytes: processed }
+        };
+        Ok((payload, effective))
     }
 
     async fn read_payload(&self, payload: &EventPayload, step_key: &str) -> Result<Vec<u8>> {
@@ -534,7 +546,7 @@ impl<S: TapeStore> RunSession<S> {
         let now = self.clock.now_ms();
         let seq = self.take_seq();
         let raw = to_canonical_cbor(&max_supported)?;
-        let payload = self.store_payload(&step_key, raw, seq).await?;
+        let (payload, _) = self.store_payload(&step_key, raw, seq).await?;
         let ev = StepEvent {
             seq,
             step_key,
@@ -575,6 +587,8 @@ impl<S: TapeStore> RunSession<S> {
     }
 
     /// Persist a completed step's canonical CBOR output and advance the run head.
+    /// Returns the effective stored CBOR bytes (post-redaction, pre-encryption) so callers
+    /// return the exact same value on live execution as on deterministic replay.
     pub async fn complete_step(
         &mut self,
         step_key: &str,
@@ -583,9 +597,9 @@ impl<S: TapeStore> RunSession<S> {
         started_at_ms: i64,
         attempt: u32,
         input_hash: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         let finished_at_ms = self.clock.now_ms();
-        let payload = self.store_payload(step_key, raw_cbor, seq).await?;
+        let (payload, effective) = self.store_payload(step_key, raw_cbor, seq).await?;
         let duration_ms = finished_at_ms.saturating_sub(started_at_ms).max(0) as u64;
         let ev = StepEvent {
             seq,
@@ -604,7 +618,8 @@ impl<S: TapeStore> RunSession<S> {
                 custom: std::mem::take(&mut self.pending_metrics),
             },
         };
-        self.persist_event(&ev).await
+        self.persist_event(&ev).await?;
+        Ok(effective)
     }
 
     /// Record a failed step attempt and return retry delay or `ERR_STEP_EXHAUSTED`.

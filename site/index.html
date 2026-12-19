@@ -10,7 +10,7 @@
     } catch {}
   </script>
   <title>forkstep — Zero-broker durable execution &amp; time-travel replay</title>
-  <meta name="description" content="Zero-broker durable execution and time-travel replay engine powered by a single Rust core, immutable FSK1 execution tapes, and SQLite or S3/R2." />
+  <meta name="description" content="Zero-broker durable execution and time-travel replay engine powered by a single Rust core, immutable FSK1 execution tapes, and SQLite, PostgreSQL, or S3/R2." />
   <meta property="og:title" content="forkstep — Zero-broker durable execution &amp; time-travel replay" />
   <meta property="og:description" content="Replay crashes in milliseconds with $0 duplicate LLM/API calls and fork any run from step N in O(1) time." />
   <meta property="og:image" content="/og-dark.png" />
@@ -78,10 +78,10 @@
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <div class="kicker">Durable Execution · Wire Format FSK1</div>
+          <div class="kicker">Durable Execution · v0.2.0 Beta · Wire Format FSK1</div>
           <h1>Replay crashes in milliseconds. Fork any run from step&nbsp;N.</h1>
           <p class="hero-lead">
-            Forkstep is a zero-broker durable execution and time-travel replay engine built on a single Rust core. Every non-deterministic side effect is appended to an immutable, content-addressed tape stored in local SQLite or S3/R2—no Temporal cluster, no RabbitMQ, no external orchestrator.
+            Forkstep is a zero-broker durable execution and time-travel replay engine built on a single Rust core. Every non-deterministic side effect is appended to an immutable, content-addressed tape stored in local SQLite, PostgreSQL, or S3/R2—no Temporal cluster, no RabbitMQ, no external orchestrator.
           </p>
           <div class="btn-row">
             <a class="btn btn-primary" href="docs.html">Read the Docs</a>
@@ -98,7 +98,8 @@
           <pre><code><span class="tok-k">import</span> { createRunner } <span class="tok-k">from</span> <span class="tok-s">"forkstep"</span>;
 
 <span class="tok-k">const</span> runner = <span class="tok-k">await</span> createRunner({
-  store: <span class="tok-s">"./local-runs.db"</span>, <span class="tok-c">// or s3:// or R2Bucket</span>
+  <span class="tok-c">// or postgres://, s3://, R2Bucket</span>
+  store: <span class="tok-s">"./local-runs.db"</span>,
 });
 
 <span class="tok-k">await</span> runner.run(<span class="tok-s">"agent-42"</span>, <span class="tok-k">async</span> (ctx) =&gt; {
@@ -124,11 +125,11 @@
       <div class="specs-strip" aria-label="Core technical specifications">
         <div class="spec-cell">
           <div class="spec-val">0 brokers</div>
-          <div class="spec-label">Embedded SQLite or S3/R2 only</div>
+          <div class="spec-label">SQLite, PostgreSQL, or S3/R2 only</div>
         </div>
         <div class="spec-cell">
-          <div class="spec-val">FSK1 + CRC-32C</div>
-          <div class="spec-label">Canonical CBOR &amp; BLAKE3 blobs</div>
+          <div class="spec-val">FSK1 + FSE1</div>
+          <div class="spec-label">Canonical CBOR, CRC-32C &amp; XChaCha20-Poly1305</div>
         </div>
         <div class="spec-cell">
           <div class="spec-val">O(1) fork</div>
@@ -136,7 +137,7 @@
         </div>
         <div class="spec-cell">
           <div class="spec-val">16 KiB</div>
-          <div class="spec-label">Default inline-to-blob threshold</div>
+          <div class="spec-label">Default inline-to-blob offload + safe GC</div>
         </div>
       </div>
     </div>
@@ -169,12 +170,12 @@
                 <div class="flow-step">
                   <div class="flow-num">02 · LEASE</div>
                   <h4>Acquire CAS Lease</h4>
-                  <p>Claim <code>runs/&lt;id&gt;/head.json</code> via <code>If-Match</code> ETag (or SQLite <code>etag_version</code>) with a 30s TTL.</p>
+                  <p>Claim <code>runs/&lt;id&gt;/head.json</code> via <code>If-Match</code> ETag (or SQLite / PostgreSQL <code>etag_version</code>) with a 30s TTL.</p>
                 </div>
                 <div class="flow-step is-highlight">
                   <div class="flow-num">03 · CHECK</div>
                   <h4>Verify Step Key</h4>
-                  <p>Match <code>&lt;name&gt;#&lt;occurrence&gt;</code> against tape cursor. Strict mode raises <code>ERR_NONDETERMINISM</code> on mismatch.</p>
+                  <p>Match <code>&lt;name&gt;#&lt;occurrence&gt;</code> against tape cursor. Strict mode raises <code>ERR_NONDETERMINISM</code> on mismatch; use <code>ctx.version()</code> to evolve workflows safely.</p>
                 </div>
                 <div class="flow-step">
                   <div class="flow-num">04 · COMMIT</div>
@@ -257,17 +258,17 @@
                 <div class="flow-step">
                   <div class="flow-num">01 · WAIT</div>
                   <h4>Schedule Timer or Signal</h4>
-                  <p><code>ctx.sleep(name, ms)</code> writes <code>sleep_scheduled</code>; <code>ctx.waitForSignal(name)</code> writes <code>signal_waiting</code>.</p>
+                  <p><code>ctx.sleep(name, ms)</code> writes <code>sleep_scheduled</code>; <code>ctx.waitForSignal(name, timeoutMs?)</code> enforces deadlines with <code>ERR_SIGNAL_TIMEOUT</code>.</p>
                 </div>
                 <div class="flow-step is-highlight">
                   <div class="flow-num">02 · SUSPEND</div>
                   <h4>Release Isolate</h4>
-                  <p>Engine marks run <code>suspended</code>, clears the lease, and throws catchable <code>ERR_RUN_SUSPENDED</code>—zero idle billing.</p>
+                  <p>Engine marks run <code>suspended</code>, indexes <code>wake_at_ms</code> in <code>wakes/</code>, clears the lease, and throws <code>ERR_RUN_SUSPENDED</code>.</p>
                 </div>
                 <div class="flow-step">
                   <div class="flow-num">03 · EVENT</div>
-                  <h4>Deliver Signal / Cron</h4>
-                  <p>Webhook calls <code>runner.signal(runId, name, payload)</code> or a Cron/Queue trigger wakes the Worker after <code>wake_at_ms</code>.</p>
+                  <h4>Deliver Signal / Poller</h4>
+                  <p>Webhook calls <code>runner.signal(runId, name, payload)</code> or <code>WakePoller</code> dispatches due runs with per-run error isolation and retry backoff.</p>
                 </div>
                 <div class="flow-step">
                   <div class="flow-num">04 · RESUME</div>
@@ -296,23 +297,23 @@
         <div class="cap-grid">
           <article class="cap-item">
             <div class="cap-index">01</div>
-            <h3>Deterministic CBOR Replay</h3>
-            <p>All step values, clocks (<code>ctx.now()</code>), and UUIDv7s (<code>ctx.uuid()</code>) are canonically CBOR-encoded with sorted map keys so hashes and replays remain byte-identical across Rust, TS, Python, and Go.</p>
+            <h3>Deterministic Replay, Parallel &amp; Versioning</h3>
+            <p>Canonical CBOR records <code>ctx.step()</code>, order-independent <code>ctx.parallel()</code> fan-out groups, <code>ctx.version()</code> markers, clocks (<code>ctx.now()</code>), and UUIDv7s (<code>ctx.uuid()</code>) consistently across Rust, TS, Python, and Go.</p>
           </article>
           <article class="cap-item">
             <div class="cap-index">02</div>
-            <h3>Content-Addressed Blob Offload</h3>
-            <p>Payloads larger than <code>inlineThresholdBytes</code> (16 KiB default) automatically compress with zstd and store once under <code>blobs/&lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob</code>, keeping execution tapes fast and small.</p>
+            <h3>Content-Addressed Blobs &amp; Safe GC</h3>
+            <p>Payloads above 16 KiB compress with zstd under <code>blobs/&lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob</code>. <code>gcBlobs()</code> snapshots timestamps first, skips blobs inside a 10-minute grace period, and aborts on undecodable events.</p>
           </article>
           <article class="cap-item">
             <div class="cap-index">03</div>
-            <h3>Single-Executor CAS Fencing</h3>
-            <p>Exclusive leases use <code>If-Match</code> ETags on S3/R2 and transactional <code>etag_version</code> checks in SQLite so two workers can never corrupt the same run simultaneously.</p>
+            <h3>Single-Executor CAS Fencing &amp; Wake Index</h3>
+            <p>Exclusive leases use <code>If-Match</code> ETags on S3/R2 and transactional <code>etag_version</code> checks in SQLite and PostgreSQL. An indexed <code>wakes/</code> store powers <code>WakePoller</code> with backoff without scanning all runs.</p>
           </article>
           <article class="cap-item">
             <div class="cap-index">04</div>
-            <h3>Built-in Trace &amp; DAG Inspector</h3>
-            <p><code>runner.inspect(runId)</code> and the <code>forkstep inspect</code> CLI return full ancestry trees, step durations, payload sizes, and custom metrics like LLM token counts.</p>
+            <h3>Encryption, Redaction &amp; DAG Inspector</h3>
+            <p>Optional <code>FSE1</code> XChaCha20-Poly1305 encryption supports <code>KeyRing</code> rotation, and <code>RedactionPolicy</code> returns redacted values identically live and on replay. Inspect and manage runs via <code>forkstep inspect|due|cancel|delete|gc</code>.</p>
           </article>
         </div>
       </div>
@@ -346,7 +347,7 @@
                 <pre><code><span class="tok-k">import</span> { createRunner } <span class="tok-k">from</span> <span class="tok-s">"forkstep"</span>;
 
 <span class="tok-k">const</span> runner = <span class="tok-k">await</span> createRunner({
-  store: <span class="tok-s">"s3://my-bucket/agent-runs"</span>, <span class="tok-c">// or "./runs.db"</span>
+  store: <span class="tok-s">"s3://my-bucket/agent-runs"</span>, <span class="tok-c">// or "./runs.db" or "postgres://..."</span>
 });
 
 <span class="tok-k">const</span> summary = <span class="tok-k">await</span> runner.run(<span class="tok-s">"research-agent-42"</span>, <span class="tok-k">async</span> (ctx) =&gt; {
@@ -415,7 +416,7 @@ runner.fork(<span class="tok-s">"agent-101"</span>, from_step=<span class="tok-s
             <div class="tabpanel-inner">
               <div class="code-block">
                 <div class="code-head">
-                  <span>bindings/go — CGO (libforkstep_ffi)</span>
+                  <span>github.com/berkormanli/forkstep/bindings/go — CGO (libforkstep_ffi)</span>
                   <button class="copy-btn" type="button" data-copy>Copy</button>
                 </div>
                 <pre><code>runner, err := forkstep.CreateRunner(forkstep.RunnerConfig{Store: <span class="tok-s">"./runs.db"</span>})
@@ -488,7 +489,7 @@ err = runner.Run(<span class="tok-s">"go-1"</span>, <span class="tok-k">func</sp
               <div class="pkt-seg"><strong>CBOR Payload</strong><span>Canonical, zstd</span></div>
             </div>
             <p style="color:var(--muted);font-size:0.94rem;line-height:1.6;">
-              Large payloads above 16 KiB offload to content-addressed <code>blobs/&lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob</code> so tape replay stays lightweight even for multi-megabyte LLM prompts, PDFs, or scraped HTML.
+              Large payloads above 16 KiB offload to content-addressed <code>blobs/&lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob</code> so tape replay stays lightweight even for multi-megabyte LLM prompts, PDFs, or scraped HTML. Optional <code>FSE1</code> encryption wraps payloads in XChaCha20-Poly1305 with a keyed BLAKE3 deterministic nonce and <code>run_id:step_key</code> AAD.
             </p>
           </div>
 
@@ -498,6 +499,8 @@ err = runner.Run(<span class="tok-s">"go-1"</span>, <span class="tok-k">func</sp
 ├── format.json
 ├── blobs/
 │   └── &lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob
+├── wakes/
+│   └── &lt;ts_16hex&gt;/&lt;run_id&gt;   <span class="tok-c"># due-run wake index</span>
 └── runs/
     └── &lt;run_id&gt;/
         ├── head.json         <span class="tok-c"># CAS lease + fork pointer</span>
@@ -530,7 +533,7 @@ err = runner.Run(<span class="tok-s">"go-1"</span>, <span class="tok-k">func</sp
             <tbody>
               <tr>
                 <th>Infrastructure</th>
-                <td>Local SQLite file or S3/R2 bucket</td>
+                <td>SQLite, PostgreSQL, or S3/R2 bucket</td>
                 <td>Clustered server, DB, workers, queues</td>
                 <td>None</td>
               </tr>
@@ -548,7 +551,7 @@ err = runner.Run(<span class="tok-s">"go-1"</span>, <span class="tok-k">func</sp
               </tr>
               <tr>
                 <th>Serverless Sleep / Signal</th>
-                <td>Native isolate release (<code>ERR_RUN_SUSPENDED</code>)</td>
+                <td>Isolate release + wake index (<code>ERR_RUN_SUSPENDED</code>)</td>
                 <td>Supported via external pollers</td>
                 <td>Holds compute open / times out</td>
               </tr>
@@ -588,7 +591,9 @@ pnpm install
 pnpm --filter @forkstep/native build
 pnpm --filter @forkstep/wasm build
 pnpm --filter forkstep test
-cargo run -p forkstep-cli -- inspect &lt;run_id&gt; --store ./runs.db</code></pre>
+pnpm --filter forkstep test:bun
+cargo run -p forkstep-cli -- due --store ./runs.db
+cargo run -p forkstep-cli -- gc --store ./runs.db --json</code></pre>
         </div>
       </div>
     </section>
@@ -596,7 +601,7 @@ cargo run -p forkstep-cli -- inspect &lt;run_id&gt; --store ./runs.db</code></pr
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>forkstep · MIT License · FSK1 tape specification v1</span>
+      <span>forkstep v0.2.0 (Beta) · MIT License · FSK1 tape specification v1</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="docs.html">Docs</a>

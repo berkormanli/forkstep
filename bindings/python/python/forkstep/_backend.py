@@ -155,7 +155,7 @@ def _lib() -> ctypes.CDLL:
     lib.fs_runner_delete.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
     lib.fs_runner_delete.restype = ctypes.c_void_p
 
-    lib.fs_runner_gc_blobs.argtypes = [ctypes.c_void_p]
+    lib.fs_runner_gc_blobs.argtypes = [ctypes.c_void_p, ctypes.c_int64]
     lib.fs_runner_gc_blobs.restype = ctypes.c_void_p
 
     lib.fs_session_version.argtypes = [

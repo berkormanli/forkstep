@@ -109,46 +109,54 @@
       </details>
 
       <header class="docs-hero">
-        <div class="kicker">Unified API Reference · v1</div>
+        <div class="kicker">Unified API Reference · v0.2.0 Beta</div>
         <h1>How to use Forkstep</h1>
-        <p>A grounded reference covering the deterministic replay state machine, storage layout, configuration options, cross-language API contract, error taxonomy, and local test workflow.</p>
+        <p>A grounded reference covering the deterministic replay state machine, storage backends (SQLite, PostgreSQL, S3/R2), configuration options, cross-language API contract, safe blob GC, privacy controls, and local test workflow.</p>
       </header>
 
       <section class="doc-section" id="mental-model" tabindex="-1">
         <h2>Mental Model</h2>
-        <p>Every workflow execution is modeled as an append-only <strong>execution tape</strong> stored inside a single SQLite database or under an S3/R2 prefix. Instead of running an external broker cluster, Forkstep enforces four invariants directly in the storage layer:</p>
+        <p>Every workflow execution is modeled as an append-only <strong>execution tape</strong> stored inside SQLite, PostgreSQL, or under an S3/R2 prefix. Instead of running an external broker cluster, Forkstep enforces its invariants directly in the storage layer:</p>
         <ul>
           <li><strong>Append-only history:</strong> Completed step events are immutable. Re-running or forking never mutates historical step outputs.</li>
           <li><strong>Copy-on-write forking:</strong> Forking creates a new <code>head.json</code> pointing to <code>{ parent: { run_id, fork_seq } }</code> in O(1) time with zero copied event data.</li>
-          <li><strong>Content-addressed offloading:</strong> Payloads above <code>inlineThresholdBytes</code> (16 KiB default) compress with zstd and offload to <code>blobs/&lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob</code>.</li>
-          <li><strong>Single-executor fencing:</strong> Each run holds a CAS-guarded lease (<code>If-Match</code> ETag on S3/R2 or transactional <code>etag_version</code> on SQLite).</li>
+          <li><strong>Content-addressed offloading &amp; safe GC:</strong> Payloads above <code>inlineThresholdBytes</code> (16 KiB default) compress with zstd under <code>blobs/&lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob</code>. <code>gcBlobs()</code> snapshots timestamps first, skips blobs younger than 10 minutes by default, and aborts on undecodable events.</li>
+          <li><strong>Single-executor fencing:</strong> Each run holds a CAS-guarded lease (<code>If-Match</code> ETag on S3/R2 or transactional <code>etag_version</code> on SQLite and PostgreSQL).</li>
+          <li><strong>Wake index scheduling:</strong> Suspended and signaled runs register deadlines in <code>_fs_wake_index</code> / <code>wakes/</code> so <code>WakePoller</code> finds due runs without scanning all <code>runs/</code> keys.</li>
+          <li><strong>Payload privacy:</strong> Optional <code>FSE1</code> XChaCha20-Poly1305 encryption protects prompts and API responses at rest (with <code>KeyRing</code> rotation); <code>RedactionPolicy</code> applies before recording and returns the redacted value identically on live execution and replay.</li>
         </ul>
       </section>
 
       <section class="doc-section" id="installation" tabindex="-1">
         <h2>Installation</h2>
-        <p>Prerequisites: Rust 1.82+ with <code>wasm32-unknown-unknown</code> and <code>wasm-pack</code>, Node 22+ with <code>pnpm</code> 9+ (always use <code>pnpm</code>, never <code>npm</code>), Python 3.10+ with <code>pytest</code>, and Go 1.23+.</p>
+        <p>Prerequisites: Rust 1.82+ with <code>wasm32-unknown-unknown</code> and <code>wasm-pack</code>, Node 22+ or Bun with <code>pnpm</code> 9+ (always use <code>pnpm</code>, never <code>npm</code>), Python 3.10+ with <code>pytest</code>, and Go 1.23+.</p>
         <div class="code-block">
           <div class="code-head">
             <span>shell</span>
             <button class="copy-btn" type="button" data-copy>Copy</button>
           </div>
-          <pre><code><span class="tok-c"># JS / TS workspace (always pnpm)</span>
+          <pre><code><span class="tok-c"># Rust (add --features postgres for PostgreSQL)</span>
+cargo add forkstep
+cargo add forkstep --features postgres
+
+<span class="tok-c"># Node.js / Bun / Cloudflare Workers</span>
+pnpm add forkstep
+
+<span class="tok-c"># Go CGO SDK (requires libforkstep_ffi on linker path)</span>
+go get github.com/berkormanli/forkstep/bindings/go
+
+<span class="tok-c"># Build from source checkout</span>
 pnpm install
 pnpm --filter @forkstep/native build
 pnpm --filter @forkstep/wasm build
-
-<span class="tok-c"># Shared C-ABI library for Go &amp; Python ctypes</span>
 cargo build --release -p forkstep-ffi
-
-<span class="tok-c"># Rust CLI inspector</span>
 cargo install --path crates/forkstep-cli</code></pre>
         </div>
       </section>
 
       <section class="doc-section" id="quickstart" tabindex="-1">
         <h2>Quickstart</h2>
-        <p>Create a runner against SQLite, S3/R2, or a Cloudflare <code>R2Bucket</code> binding, wrap side effects in <code>ctx.step()</code>, and fork from any step name or sequence number.</p>
+        <p>Create a runner against SQLite, PostgreSQL, S3/R2, or a Cloudflare <code>R2Bucket</code> binding, wrap side effects in <code>ctx.step()</code>, and fork from any step name or sequence number.</p>
         <div class="code-block">
           <div class="code-head">
             <span>quickstart.ts</span>
@@ -157,7 +165,7 @@ cargo install --path crates/forkstep-cli</code></pre>
           <pre><code><span class="tok-k">import</span> { createRunner } <span class="tok-k">from</span> <span class="tok-s">"forkstep"</span>;
 
 <span class="tok-k">const</span> runner = <span class="tok-k">await</span> createRunner({
-  store: <span class="tok-s">"./local-runs.db"</span>, <span class="tok-c">// or "s3://my-bucket/agent-runs" or R2Bucket</span>
+  store: <span class="tok-s">"./local-runs.db"</span>, <span class="tok-c">// or "postgres://...", "s3://...", or R2Bucket</span>
 });
 
 <span class="tok-k">const</span> result = <span class="tok-k">await</span> runner.run(<span class="tok-s">"research-agent-42"</span>, <span class="tok-k">async</span> (ctx) =&gt; {
@@ -196,7 +204,7 @@ cargo install --path crates/forkstep-cli</code></pre>
                 <th><code>store</code></th>
                 <td><code>string | R2Bucket</code></td>
                 <td><em>(required)</em></td>
-                <td>Local SQLite path (<code>./runs.db</code>), S3/R2 URI (<code>s3://bucket/prefix</code>), or Cloudflare <code>R2Bucket</code>.</td>
+                <td><code>memory://</code>, SQLite path (<code>./runs.db</code>), PostgreSQL URI (<code>postgres://user:pass@host:5432/db</code>), S3/R2 URI (<code>s3://bucket/prefix</code>), or Cloudflare <code>R2Bucket</code>.</td>
               </tr>
               <tr>
                 <th><code>inlineThresholdBytes</code></th>
@@ -221,6 +229,24 @@ cargo install --path crates/forkstep-cli</code></pre>
                 <td><code>&quot;strict&quot; | &quot;lenient&quot;</code></td>
                 <td><code>&quot;strict&quot;</code></td>
                 <td><code>&quot;strict&quot;</code> raises <code>ERR_NONDETERMINISM</code> if step keys diverge on replay.</td>
+              </tr>
+              <tr>
+                <th><code>encryptionKeyHex</code></th>
+                <td><code>string</code></td>
+                <td><em>(optional)</em></td>
+                <td>32-byte hex key enabling <code>FSE1</code> XChaCha20-Poly1305 encryption of recorded payloads at rest.</td>
+              </tr>
+              <tr>
+                <th><code>encryptionKeyId</code></th>
+                <td><code>string</code></td>
+                <td><code>&quot;default&quot;</code></td>
+                <td>Active key identifier for <code>KeyRing</code> rotation.</td>
+              </tr>
+              <tr>
+                <th><code>redactFields</code></th>
+                <td><code>string[]</code></td>
+                <td><em>(optional)</em></td>
+                <td>Case-insensitive field names redacted recursively before saving; both live execution and replay return the redacted value.</td>
               </tr>
             </tbody>
           </table>
@@ -265,9 +291,37 @@ cargo install --path crates/forkstep-cli</code></pre>
                 <td><code>Promise&lt;RunTrace&gt;</code></td>
                 <td>Returns full DAG ancestry, step timeline, durations, payload metadata, and custom metrics.</td>
               </tr>
+              <tr>
+                <th><code>runner.listRuns()</code></th>
+                <td><code>Promise&lt;string[]&gt;</code></td>
+                <td>Lists known run IDs in the backing store.</td>
+              </tr>
+              <tr>
+                <th><code>runner.listDueRuns(limit?)</code></th>
+                <td><code>Promise&lt;string[]&gt;</code></td>
+                <td>Queries the wake index for suspended or signaled runs due now (oldest-first).</td>
+              </tr>
+              <tr>
+                <th><code>runner.cancel(runId, reason?)</code></th>
+                <td><code>Promise&lt;void&gt;</code></td>
+                <td>Marks a run <code>cancelled</code> and clears its wake entry; resuming raises <code>ERR_RUN_CANCELLED</code>.</td>
+              </tr>
+              <tr>
+                <th><code>runner.delete(runId, opts?)</code></th>
+                <td><code>Promise&lt;void&gt;</code></td>
+                <td>Permanently deletes a run. Refuses to delete parents of forks unless <code>{ force: true }</code>.</td>
+              </tr>
+              <tr>
+                <th><code>runner.gcBlobs(opts?)</code></th>
+                <td><code>Promise&lt;GcReport&gt;</code></td>
+                <td>Deletes unreferenced blobs older than <code>opts.minAgeMs</code> (default 10 minutes) and aborts on corrupt events.</td>
+              </tr>
             </tbody>
           </table>
         </div>
+        <p style="color:var(--muted);font-size:0.9rem;margin-top:0.75rem;">
+          In Rust, <code>Runner::prune_runs(RetentionPolicy)</code> deletes expired terminal runs leaf-first, and <code>WakePoller</code> dispatches due runs with <code>PollReport</code>, configurable retry backoff, and an <code>on_tick</code> observer callback in <code>run_loop</code>.
+        </p>
       </section>
 
       <section class="doc-section" id="context-api" tabindex="-1">
@@ -296,7 +350,17 @@ cargo install --path crates/forkstep-cli</code></pre>
               <tr>
                 <th><code>ctx.waitForSignal</code></th>
                 <td><code>(name, timeoutMs?) -&gt; Promise&lt;T&gt;</code></td>
-                <td>Pauses until <code>runner.signal(runId, name, payload)</code> is delivered.</td>
+                <td>Pauses until <code>runner.signal(runId, name, payload)</code> arrives; enforces <code>timeoutMs</code> with <code>ERR_SIGNAL_TIMEOUT</code>.</td>
+              </tr>
+              <tr>
+                <th><code>ctx.parallel</code></th>
+                <td><code>(groupName, tasks) -&gt; Promise&lt;Record&lt;string, T&gt;&gt;</code></td>
+                <td>Runs named branches concurrently with order-independent replay and partial crash recovery.</td>
+              </tr>
+              <tr>
+                <th><code>ctx.version</code></th>
+                <td><code>(changeId, min, max) -&gt; Promise&lt;number&gt;</code></td>
+                <td>Returns <code>0</code> for legacy unversioned tapes (when <code>min === 0</code>) so strict-replay workflows can evolve safely.</td>
               </tr>
               <tr>
                 <th><code>ctx.now</code></th>
@@ -344,12 +408,14 @@ bucket_name = <span class="tok-s">"forkstep-agent-tapes"</span></code></pre>
             <span>shell</span>
             <button class="copy-btn" type="button" data-copy>Copy</button>
           </div>
-          <pre><code><span class="tok-c"># Rust core, store, engine (incl. crash-injection), FFI &amp; CLI</span>
+          <pre><code><span class="tok-c"># Rust core, store, engine (incl. crash-injection &amp; GC safety), FFI &amp; CLI</span>
 cargo test --workspace --exclude forkstep-wasm --exclude forkstep-native
+cargo test -p forkstep-core --test fuzz_decoders
 cargo clippy --workspace --exclude forkstep-wasm --exclude forkstep-native --all-targets -- -D warnings
 
-<span class="tok-c"># TypeScript SDK (native SQLite + WASM R2Bucket)</span>
+<span class="tok-c"># TypeScript SDK on Node 22 &amp; Bun (native SQLite/Postgres + WASM R2Bucket)</span>
 pnpm --filter forkstep test
+pnpm --filter forkstep test:bun
 
 <span class="tok-c"># Python SDK (sync + asyncio via libforkstep_ffi)</span>
 PYTHONPATH=bindings/python/python pytest -v bindings/python/tests
@@ -357,8 +423,10 @@ PYTHONPATH=bindings/python/python pytest -v bindings/python/tests
 <span class="tok-c"># Go CGO SDK</span>
 cd bindings/go &amp;&amp; DYLD_LIBRARY_PATH=../../target/release go test -v ./...
 
-<span class="tok-c"># Inspect any run DAG from CLI</span>
-cargo run -p forkstep-cli -- inspect research-agent-42-v2 --store ./runs.db --json</code></pre>
+<span class="tok-c"># CLI lifecycle &amp; inspection</span>
+cargo run -p forkstep-cli -- inspect research-agent-42-v2 --store ./runs.db --json
+cargo run -p forkstep-cli -- due --store ./runs.db --json
+cargo run -p forkstep-cli -- gc --store ./runs.db --min-age-ms 600000 --json</code></pre>
         </div>
       </section>
 
@@ -391,8 +459,16 @@ cargo run -p forkstep-cli -- inspect research-agent-42-v2 --store ./runs.db --js
                 <td>Catchable control signal indicating the run paused on <code>sleep</code> or <code>waitForSignal</code>.</td>
               </tr>
               <tr>
+                <th><code>ERR_SIGNAL_TIMEOUT</code></th>
+                <td><code>waitForSignal</code> exceeded its configured <code>timeoutMs</code> deadline without receiving a signal.</td>
+              </tr>
+              <tr>
+                <th><code>ERR_RUN_CANCELLED</code></th>
+                <td>Attempted to start or resume a run previously cancelled via <code>runner.cancel()</code>.</td>
+              </tr>
+              <tr>
                 <th><code>ERR_CORRUPT_TAPE</code></th>
-                <td>Magic header, raw length, CRC-32C, or BLAKE3 mismatch on <code>.evt</code> or <code>.blob</code>.</td>
+                <td>Magic header, unknown flags, raw length, CRC-32C, BLAKE3, or <code>FSE1</code> authentication mismatch.</td>
               </tr>
             </tbody>
           </table>
@@ -407,6 +483,8 @@ cargo run -p forkstep-cli -- inspect research-agent-42-v2 --store ./runs.db --js
           <li><a href="https://github.com/berkormanli/forkstep/blob/main/docs/api-reference.md" rel="noopener">Unified API Reference (<code>docs/api-reference.md</code>) ↗</a></li>
           <li><a href="https://github.com/berkormanli/forkstep/blob/main/docs/implementation-roadmap.md" rel="noopener">Implementation Roadmap (<code>docs/implementation-roadmap.md</code>) ↗</a></li>
           <li><a href="https://github.com/berkormanli/forkstep/blob/main/docs/development-guide.md" rel="noopener">Development Guide (<code>docs/development-guide.md</code>) ↗</a></li>
+          <li><a href="https://github.com/berkormanli/forkstep/blob/main/CHANGELOG.md" rel="noopener">Changelog (<code>CHANGELOG.md</code>) ↗</a></li>
+          <li><a href="https://github.com/berkormanli/forkstep/blob/main/LICENSE" rel="noopener">MIT License (<code>LICENSE</code>) ↗</a></li>
         </ul>
       </section>
     </main>
@@ -414,7 +492,7 @@ cargo run -p forkstep-cli -- inspect research-agent-42-v2 --store ./runs.db --js
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>forkstep · MIT License · FSK1 tape specification v1</span>
+      <span>forkstep v0.2.0 (Beta) · MIT License · FSK1 tape specification v1</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="docs.html">Docs</a>

@@ -507,7 +507,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "forkstep"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "forkstep-core",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "forkstep-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "forkstep-core",
  "forkstep-engine",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "forkstep-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "forkstep-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "forkstep-core",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "forkstep-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "forkstep-native"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "forkstep-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "forkstep-core",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "forkstep-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

@@ -209,6 +209,7 @@ def test_7_timeout_wake_index_lifecycle_gc_parallel_version_and_privacy(tmp_path
     assert calls["a"] == 1
     assert calls["b"] == 2
     assert res["a"]["api_key"] == "[REDACTED]"
+    assert res["b"]["api_key"] == "[REDACTED]"  # live == replay!
     assert res["b"]["val"] == 20
 
     # cancel, delete, gc_blobs
@@ -220,5 +221,8 @@ def test_7_timeout_wake_index_lifecycle_gc_parallel_version_and_privacy(tmp_path
     big = "Z" * 32_768
     runner.run_sync("py-gc", lambda ctx: ctx.step_sync("big", lambda: big))
     runner.delete("py-gc")
-    report = runner.gc_blobs()
+    report_grace = runner.gc_blobs()
+    assert len(report_grace["deleted_blobs"]) == 0
+    assert report_grace["skipped_recent_blobs"] >= 1
+    report = runner.gc_blobs(min_age_ms=0)
     assert len(report["deleted_blobs"]) >= 1

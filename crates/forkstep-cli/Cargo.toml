@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 forkstep-core.workspace = true
-forkstep-engine = { workspace = true, features = ["sqlite", "s3"] }
-forkstep-store = { workspace = true, features = ["sqlite", "s3"] }
+forkstep-engine = { workspace = true, features = ["sqlite", "s3", "postgres"] }
+forkstep-store = { workspace = true, features = ["sqlite", "s3", "postgres"] }
 serde_json.workspace = true
 tokio.workspace = true

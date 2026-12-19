@@ -88,6 +88,10 @@ impl<S: TapeStore> TapeStore for FaultInjectingStore<S> {
         self.inner.list_blobs().await
     }
 
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        self.inner.list_blobs_with_timestamps().await
+    }
+
     async fn delete_blob(&self, hash: &str) -> Result<()> {
         self.inner.delete_blob(hash).await
     }
@@ -1032,7 +1036,7 @@ async fn wake_index_and_poller_wakes_due_runs() {
     let poller = WakePoller::new(runner.clone(), 10);
     let woken = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
     let w = woken.clone();
-    let dispatched = poller
+    let report = poller
         .poll_once(move |rid| {
             let ww = w.clone();
             async move {
@@ -1042,9 +1046,86 @@ async fn wake_index_and_poller_wakes_due_runs() {
         })
         .await
         .unwrap();
-    assert!(dispatched.contains(&"sig-c".to_string()));
-    assert!(dispatched.contains(&"due-a".to_string()));
-    assert!(!dispatched.contains(&"due-b".to_string()));
+    assert!(report.failed.is_empty());
+    assert!(report.dispatched.contains(&"sig-c".to_string()));
+    assert!(report.dispatched.contains(&"due-a".to_string()));
+    assert!(!report.dispatched.contains(&"due-b".to_string()));
+}
+
+#[tokio::test]
+async fn wake_poller_isolates_failures_defers_bad_run_and_reports_ticks() {
+    let store = MemoryStore::new();
+    let clock = Arc::new(MockClock::new(10_000));
+    let runner = Runner::new(store, RunnerConfig::default()).with_clock(clock.clone());
+
+    let _ = runner.run("bad-run", |ctx| async move { ctx.sleep("w", 100).await }).await;
+    clock.advance(500);
+    let _ = runner.run("good-run", |ctx| async move { ctx.sleep("w", 100).await }).await;
+    clock.advance(500);
+
+    // 1. poll_once with batch_limit=10 processes BOTH even when bad-run fails
+    let poller_all = WakePoller::new(runner.clone(), 10).with_retry_backoff_ms(None);
+    let rep = poller_all
+        .poll_once(|rid| async move {
+            if rid == "bad-run" {
+                Err(ForkstepError::Storage("boom".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(rep.failed.len(), 1);
+    assert_eq!(rep.failed[0].0, "bad-run");
+    assert_eq!(rep.dispatched, vec!["good-run".to_string()]);
+
+    // 2. With batch_limit=1 and backoff, failing bad-run is deferred so tick 2 dispatches good-run!
+    let poller_one = WakePoller::new(runner.clone(), 1).with_retry_backoff_ms(Some(60_000));
+    let r1 = poller_one
+        .poll_once(|rid| async move {
+            if rid == "bad-run" {
+                Err(ForkstepError::Storage("still broken".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.failed.len(), 1);
+    assert_eq!(r1.failed[0].0, "bad-run");
+
+    let r2 = poller_one.poll_once(|_| async { Ok(()) }).await.unwrap();
+    assert!(r2.failed.is_empty());
+    assert_eq!(r2.dispatched, vec!["good-run".to_string()]);
+
+    // 3. run_loop surfaces tick results to on_tick instead of silently swallowing errors
+    clock.advance(120_000);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let seen_fail = Arc::new(AtomicBool::new(false));
+    let sf = seen_fail.clone();
+    let tx_opt = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+    let tx_c = tx_opt.clone();
+    WakePoller::new(runner, 10)
+        .run_loop(
+            std::time::Duration::from_millis(5),
+            rx,
+            |_| async { Err(ForkstepError::Storage("tick-err".into())) },
+            move |tick_res| {
+                if let Ok(r) = tick_res {
+                    if !r.failed.is_empty() {
+                        sf.store(true, Ordering::SeqCst);
+                        if let Ok(mut guard) = tx_c.try_lock() {
+                            if let Some(s) = guard.take() {
+                                let _ = s.send(());
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(seen_fail.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -1112,9 +1193,47 @@ async fn lifecycle_cancel_delete_retention_and_blob_gc() {
     assert!(prune.deleted_runs.contains(&"to-cancel".to_string()));
     assert!(prune.skipped_with_children.contains(&"parent".to_string()));
 
-    let gc = runner.gc_blobs().await.unwrap();
+    // Default grace period protects recent unreferenced blobs
+    let gc_grace = runner.gc_blobs().await.unwrap();
+    assert_eq!(gc_grace.deleted_blobs.len(), 0);
+    assert_eq!(gc_grace.skipped_recent_blobs, 1);
+    assert_eq!(gc_grace.retained_blobs, 1);
+
+    // Explicit min_age_ms = 0 deletes the orphan blob immediately
+    let gc = runner.gc_blobs_with_grace(0).await.unwrap();
     assert_eq!(gc.deleted_blobs.len(), 1);
     assert_eq!(gc.retained_blobs, 1);
+    assert_eq!(gc.skipped_recent_blobs, 0);
+}
+
+#[tokio::test]
+async fn blob_gc_grace_period_and_corrupt_event_aborts_safely() {
+    let store = MemoryStore::new();
+    let runner = Runner::new(store.clone(), RunnerConfig::default());
+
+    // Upload a fresh unreferenced blob (simulating in-flight put_blob before append_event)
+    let raw = vec![0x42u8; 20_000];
+    let (hash, comp) = forkstep_core::encode_blob(&raw).unwrap();
+    store.put_blob(&hash, raw.len() as u64, comp).await.unwrap();
+
+    // Default gc_blobs skips the fresh blob because it is within the 10-min grace period
+    let rep_grace = runner.gc_blobs().await.unwrap();
+    assert!(rep_grace.deleted_blobs.is_empty());
+    assert_eq!(rep_grace.skipped_recent_blobs, 1);
+    assert!(store.get_blob(&hash).await.unwrap().is_some());
+
+    // Inject a run with a corrupt/undecodable event frame
+    let head = RunHead::new("corrupt-run", 1_000);
+    store.put_head_cas(&head, None).await.unwrap();
+    store
+        .append_event("corrupt-run", 1, b"NOT_A_VALID_FSK1_EVENT".to_vec())
+        .await
+        .unwrap();
+
+    // Even with min_age_ms = 0, GC MUST abort with ERR_CORRUPT_TAPE and delete ZERO blobs!
+    let err = runner.gc_blobs_with_grace(0).await.unwrap_err();
+    assert_eq!(err.code(), "ERR_CORRUPT_TAPE");
+    assert!(store.get_blob(&hash).await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -1235,9 +1354,10 @@ async fn privacy_encryption_key_rotation_and_field_redaction() {
     );
 
     let secret_payload = serde_json::json!({ "answer": "42", "api_key": "sk-super-secret" });
+    let sp1 = secret_payload.clone();
     let out: serde_json::Value = runner_k1
         .run("priv-1", |ctx| async move {
-            let p = secret_payload.clone();
+            let p = sp1.clone();
             ctx.step("llm", move || {
                 let pp = p.clone();
                 async move { Ok(pp) }
@@ -1247,6 +1367,8 @@ async fn privacy_encryption_key_rotation_and_field_redaction() {
         .await
         .unwrap();
     assert_eq!(out["answer"], "42");
+    // Live execution MUST return the redacted value so live == replay deterministically!
+    assert_eq!(out["api_key"], "[REDACTED]");
 
     // Verify decoded StepCompleted payload is FSE1-encrypted with neither secret nor answer in plaintext!
     let raw_events = store.load_events("priv-1", None).await.unwrap();
@@ -1270,7 +1392,7 @@ async fn privacy_encryption_key_rotation_and_field_redaction() {
         .with_key_hex("k1", &"aa".repeat(32))
         .unwrap();
     let runner_k2 = Runner::new(
-        store,
+        store.clone(),
         RunnerConfig {
             encryption: Some(k2_rotated),
             ..Default::default()
@@ -1287,4 +1409,38 @@ async fn privacy_encryption_key_rotation_and_field_redaction() {
         .unwrap();
     assert_eq!(replayed["answer"], "42");
     assert_eq!(replayed["api_key"], "[REDACTED]");
+    assert_eq!(out, replayed);
+
+    // Encryption WITHOUT redaction preserves secrets identically across live and replay!
+    let enc_only = Runner::new(
+        store.clone(),
+        RunnerConfig {
+            encryption: Some(KeyRing::from_hex("k1", &"aa".repeat(32)).unwrap()),
+            ..Default::default()
+        },
+    );
+    let sp2 = secret_payload.clone();
+    let live_enc: serde_json::Value = enc_only
+        .run("priv-enc-only", |ctx| async move {
+            let p = sp2.clone();
+            ctx.step("llm", move || {
+                let pp = p.clone();
+                async move { Ok(pp) }
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    let replay_enc: serde_json::Value = enc_only
+        .run("priv-enc-only", |ctx| async move {
+            ctx.step("llm", || async {
+                Err::<serde_json::Value, _>(ForkstepError::Storage("must replay".into()))
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_enc["api_key"], "sk-super-secret");
+    assert_eq!(replay_enc["api_key"], "sk-super-secret");
+    assert_eq!(live_enc, replay_enc);
 }

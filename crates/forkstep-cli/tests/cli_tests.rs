@@ -174,7 +174,7 @@ async fn cli_due_cancel_delete_and_gc() {
     assert!(del_out.status.success());
 
     let gc_out = Command::new(bin)
-        .args(["gc", "--store", &db_str, "--json"])
+        .args(["gc", "--store", &db_str, "--min-age-ms", "0", "--json"])
         .output()
         .unwrap();
     assert!(gc_out.status.success());

@@ -13,7 +13,7 @@ import {
 } from "./index.js";
 
 function createMockR2Bucket(): R2BucketLike {
-  const objects = new Map<string, { bytes: Uint8Array; etag: string }>();
+  const objects = new Map<string, { bytes: Uint8Array; etag: string; uploaded: Date }>();
   let ver = 1;
   return {
     async get(key: string) {
@@ -44,7 +44,7 @@ function createMockR2Bucket(): R2BucketLike {
             ? new TextEncoder().encode(value)
             : new Uint8Array(value);
       const etag = `etag-${ver++}`;
-      objects.set(key, { bytes, etag });
+      objects.set(key, { bytes, etag, uploaded: new Date() });
       return { etag };
     },
     async delete(key: string) {
@@ -52,9 +52,9 @@ function createMockR2Bucket(): R2BucketLike {
     },
     async list(options) {
       const prefix = options?.prefix ?? "";
-      const out: Array<{ key: string }> = [];
-      for (const k of objects.keys()) {
-        if (k.startsWith(prefix)) out.push({ key: k });
+      const out: Array<{ key: string; uploaded?: Date }> = [];
+      for (const [k, entry] of objects.entries()) {
+        if (k.startsWith(prefix)) out.push({ key: k, uploaded: entry.uploaded });
       }
       return { objects: out };
     },
@@ -361,12 +361,14 @@ test("9. listRuns, listDueRuns, cancel, delete, gcBlobs, parallel, version & pri
   const parOut = await runPar();
   assert.equal(parOut.a.answer, "v1-a");
   assert.equal(parOut.b.answer, "v1-b");
+  assert.equal(parOut.a.api_key, "[REDACTED]");
+  assert.equal(parOut.b.api_key, "[REDACTED]"); // Live execution matches replay!
   assert.equal(aRuns, 1); // Branch 'a' replayed with zero re-execution!
   assert.equal(bRuns, 2);
 
-  // Replay reads decrypted & redacted api_key
+  // Replay reads decrypted & redacted api_key identically
   const replayed = await runPar();
-  assert.equal(replayed.a.api_key, "[REDACTED]");
+  assert.deepEqual(replayed, parOut);
 
   // listRuns, cancel, delete, gcBlobs
   const bigRun = "Z".repeat(24_000);
@@ -393,6 +395,21 @@ test("9. listRuns, listDueRuns, cancel, delete, gcBlobs, parallel, version & pri
   assert.ok(due.includes("due-sig"));
 
   await runner.delete("blob-to-delete");
-  const gc = await runner.gcBlobs();
+  const gcGrace = await runner.gcBlobs();
+  assert.equal(gcGrace.deleted_blobs.length, 0);
+  assert.equal(gcGrace.skipped_recent_blobs, 1);
+
+  const gc = await runner.gcBlobs({ minAgeMs: 0 });
   assert.equal(gc.deleted_blobs.length, 1);
+  assert.equal(gc.skipped_recent_blobs, 0);
+});
+
+test("10. @forkstep/native routes postgres:// URIs to PostgresStore", async () => {
+  await assert.rejects(
+    () => createRunner({ store: "postgres://127.0.0.1:1/nonexistent" }),
+    (err: unknown) =>
+      err instanceof ForkstepError &&
+      err.code === "ERR_STORAGE" &&
+      err.message.toLowerCase().includes("postgres")
+  );
 });

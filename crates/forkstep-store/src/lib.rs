@@ -16,6 +16,20 @@ pub use s3::S3Store;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
 
+pub(crate) fn wall_clock_ms() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Abstract durable tape storage backend supporting Memory, SQLite, S3/R2, and Workers R2.
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -58,6 +72,16 @@ pub trait TapeStore: Send + Sync {
 
     /// List all content-addressed blob hashes currently stored.
     async fn list_blobs(&self) -> Result<Vec<String>>;
+
+    /// List all content-addressed blob hashes alongside their creation timestamp (epoch ms), when known.
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        Ok(self
+            .list_blobs()
+            .await?
+            .into_iter()
+            .map(|h| (h, None))
+            .collect())
+    }
 
     /// Permanently delete a content-addressed blob by BLAKE3 hash.
     async fn delete_blob(&self, hash: &str) -> Result<()>;

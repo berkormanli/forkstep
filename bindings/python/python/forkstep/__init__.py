@@ -38,7 +38,7 @@ class WorkflowContext:
                 if inspect.isawaitable(out):
                     out = await out
                 payload_b64 = encode_payload(out)
-                take_json(
+                cres = take_json(
                     _lib().fs_session_complete_step(
                         self._ptr,
                         step_key.encode("utf-8"),
@@ -48,7 +48,7 @@ class WorkflowContext:
                         attempt,
                     )
                 )
-                return out
+                return decode_payload(cres["payload_b64"]) if "payload_b64" in cres else out
             except ForkstepError:
                 raise
             except Exception as exc:
@@ -83,7 +83,7 @@ class WorkflowContext:
             started_at_ms = int(res.get("started_at_ms", int(time.time() * 1000)))
             try:
                 out = fn()
-                take_json(
+                cres = take_json(
                     _lib().fs_session_complete_step(
                         self._ptr,
                         step_key.encode("utf-8"),
@@ -93,7 +93,7 @@ class WorkflowContext:
                         attempt,
                     )
                 )
-                return out
+                return decode_payload(cres["payload_b64"]) if "payload_b64" in cres else out
             except ForkstepError:
                 raise
             except Exception as exc:
@@ -172,7 +172,7 @@ class WorkflowContext:
             out = fn()
             if inspect.isawaitable(out):
                 out = await out
-            take_json(
+            cres = take_json(
                 _lib().fs_session_complete_step(
                     self._ptr,
                     step_key.encode("utf-8"),
@@ -182,7 +182,7 @@ class WorkflowContext:
                     1,
                 )
             )
-            return branch_name, out
+            return branch_name, (decode_payload(cres["payload_b64"]) if "payload_b64" in cres else out)
 
         pairs = await asyncio.gather(
             *(run_branch(name, fn) for name, fn in tasks.items())
@@ -317,8 +317,9 @@ class Runner:
             _lib().fs_runner_delete(self._ptr, run_id.encode("utf-8"), 1 if force else 0)
         )
 
-    def gc_blobs(self) -> dict[str, Any]:
-        res = take_json(_lib().fs_runner_gc_blobs(self._ptr))
+    def gc_blobs(self, min_age_ms: int | None = None) -> dict[str, Any]:
+        arg = -1 if min_age_ms is None else int(min_age_ms)
+        res = take_json(_lib().fs_runner_gc_blobs(self._ptr, arg))
         return res["report"]
 
 

@@ -23,7 +23,7 @@ interface SessionBackend {
     payloadB64: string,
     startedAtMs: number,
     attempt: number
-  ): Promise<void>;
+  ): Promise<string>;
   failStep(
     stepKey: string,
     errorCode: string,
@@ -54,7 +54,7 @@ interface RunnerBackend {
   listDueRuns(limit?: number | null): Promise<string[] | string>;
   cancel(runId: string, reason?: string | null): Promise<void>;
   deleteRun(runId: string, force?: boolean | null): Promise<void>;
-  gcBlobs(): Promise<string>;
+  gcBlobs(minAgeMs?: number | null): Promise<string>;
 }
 
 export interface StepOptions {
@@ -89,14 +89,14 @@ export class WorkflowContext {
       const startedAtMs = decision.started_at_ms ?? Date.now();
       try {
         const value = await fn();
-        await this.session.completeStep(
+        const effectiveB64 = await this.session.completeStep(
           decision.step_key,
           decision.seq,
           encodePayloadB64(value),
           startedAtMs,
           attempt
         );
-        return value;
+        return effectiveB64 ? decodePayloadB64<T>(effectiveB64) : value;
       } catch (err) {
         if (err instanceof ForkstepError) throw err;
         const retryable = opts?.retryable ? opts.retryable(err) : true;
@@ -194,14 +194,14 @@ export class WorkflowContext {
           return [branchName, decodePayloadB64<T>(decision.payload_b64)] as const;
         }
         const val = await fn();
-        await this.session.completeStep(
+        const effectiveB64 = await this.session.completeStep(
           decision.step_key,
           decision.seq,
           encodePayloadB64(val),
           decision.started_at_ms ?? Date.now(),
           1
         );
-        return [branchName, val] as const;
+        return [branchName, effectiveB64 ? decodePayloadB64<T>(effectiveB64) : val] as const;
       })
     );
     await this.session.finishParallelGroup(groupKey);
@@ -314,9 +314,9 @@ export class Runner {
     }
   }
 
-  async gcBlobs(): Promise<GcReport> {
+  async gcBlobs(opts?: { minAgeMs?: number }): Promise<GcReport> {
     try {
-      const raw = await this.backend.gcBlobs();
+      const raw = await this.backend.gcBlobs(opts?.minAgeMs ?? null);
       return JSON.parse(raw) as GcReport;
     } catch (err) {
       throw parseBackendError(err);
@@ -328,8 +328,18 @@ async function createNativeBackend(store: string, cfgJson: string): Promise<Runn
   const { createRequire } = await import("node:module");
   const req = createRequire(import.meta.url);
   const native = req("@forkstep/native") as {
-    NativeRunner: new (storeUri: string, configJson?: string | null) => RunnerBackend;
+    NativeRunner: {
+      new (storeUri: string, configJson?: string | null): RunnerBackend;
+      connect?: (storeUri: string, configJson?: string | null) => Promise<RunnerBackend>;
+    };
   };
+  if (typeof native.NativeRunner.connect === "function") {
+    try {
+      return await native.NativeRunner.connect(store, cfgJson);
+    } catch (err) {
+      throw parseBackendError(err);
+    }
+  }
   return new native.NativeRunner(store, cfgJson);
 }
 

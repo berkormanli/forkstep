@@ -9,7 +9,7 @@ use crate::TapeStore;
 struct Inner {
     heads: BTreeMap<String, (RunHead, u64)>,
     events: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
-    blobs: BTreeMap<String, Vec<u8>>,
+    blobs: BTreeMap<String, (Vec<u8>, i64)>,
     wakes: BTreeSet<(i64, String)>,
 }
 
@@ -127,7 +127,11 @@ impl TapeStore for MemoryStore {
             .inner
             .lock()
             .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
-        guard.blobs.entry(hash.to_string()).or_insert(data_zstd);
+        let now = crate::wall_clock_ms();
+        guard
+            .blobs
+            .entry(hash.to_string())
+            .or_insert((data_zstd, now));
         Ok(())
     }
 
@@ -136,7 +140,7 @@ impl TapeStore for MemoryStore {
             .inner
             .lock()
             .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
-        Ok(guard.blobs.get(hash).cloned())
+        Ok(guard.blobs.get(hash).map(|(b, _)| b.clone()))
     }
 
     async fn list_runs(&self) -> Result<Vec<String>> {
@@ -200,6 +204,18 @@ impl TapeStore for MemoryStore {
             .lock()
             .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
         Ok(guard.blobs.keys().cloned().collect())
+    }
+
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
+        Ok(guard
+            .blobs
+            .iter()
+            .map(|(h, (_, ts))| (h.clone(), Some(*ts)))
+            .collect())
     }
 
     async fn delete_blob(&self, hash: &str) -> Result<()> {

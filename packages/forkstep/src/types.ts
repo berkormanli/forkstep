@@ -20,7 +20,7 @@ export interface R2BucketLike {
     options?: { onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } }
   ): Promise<{ etag?: string } | null>;
   delete?(key: string): Promise<void>;
-  list(options?: { prefix?: string }): Promise<{ objects: Array<{ key: string }> }>;
+  list(options?: { prefix?: string }): Promise<{ objects: Array<{ key: string; uploaded?: Date }> }>;
 }
 
 export interface RunnerConfig {
@@ -39,6 +39,7 @@ export interface RunnerConfig {
 export interface GcReport {
   scanned_blobs: number;
   retained_blobs: number;
+  skipped_recent_blobs: number;
   deleted_blobs: string[];
 }
 

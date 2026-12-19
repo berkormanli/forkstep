@@ -12,7 +12,7 @@ use forkstep_engine::{
     FailDecision, ForkOptions, ReplayMode, RetryPolicy, RunSession, Runner, RunnerConfig,
     StepDecision, StepSelector,
 };
-use forkstep_store::{MemoryStore, S3Store, SqliteStore, TapeStore};
+use forkstep_store::{MemoryStore, PostgresStore, S3Store, SqliteStore, TapeStore};
 use serde::Deserialize;
 use tokio::runtime::Runtime;
 
@@ -20,6 +20,7 @@ enum StoreBackend {
     Memory(MemoryStore),
     Sqlite(SqliteStore),
     S3(S3Store),
+    Postgres(PostgresStore),
 }
 
 #[async_trait::async_trait]
@@ -29,6 +30,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.get_head(run_id).await,
             StoreBackend::Sqlite(s) => s.get_head(run_id).await,
             StoreBackend::S3(s) => s.get_head(run_id).await,
+            StoreBackend::Postgres(s) => s.get_head(run_id).await,
         }
     }
 
@@ -41,6 +43,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.put_head_cas(head, expected_etag).await,
             StoreBackend::Sqlite(s) => s.put_head_cas(head, expected_etag).await,
             StoreBackend::S3(s) => s.put_head_cas(head, expected_etag).await,
+            StoreBackend::Postgres(s) => s.put_head_cas(head, expected_etag).await,
         }
     }
 
@@ -49,6 +52,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
             StoreBackend::Sqlite(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
             StoreBackend::S3(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
+            StoreBackend::Postgres(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
         }
     }
 
@@ -57,6 +61,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.load_events(run_id, max_seq).await,
             StoreBackend::Sqlite(s) => s.load_events(run_id, max_seq).await,
             StoreBackend::S3(s) => s.load_events(run_id, max_seq).await,
+            StoreBackend::Postgres(s) => s.load_events(run_id, max_seq).await,
         }
     }
 
@@ -65,6 +70,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.put_blob(hash, raw_len, data_zstd).await,
             StoreBackend::Sqlite(s) => s.put_blob(hash, raw_len, data_zstd).await,
             StoreBackend::S3(s) => s.put_blob(hash, raw_len, data_zstd).await,
+            StoreBackend::Postgres(s) => s.put_blob(hash, raw_len, data_zstd).await,
         }
     }
 
@@ -73,6 +79,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.get_blob(hash).await,
             StoreBackend::Sqlite(s) => s.get_blob(hash).await,
             StoreBackend::S3(s) => s.get_blob(hash).await,
+            StoreBackend::Postgres(s) => s.get_blob(hash).await,
         }
     }
 
@@ -81,6 +88,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.list_runs().await,
             StoreBackend::Sqlite(s) => s.list_runs().await,
             StoreBackend::S3(s) => s.list_runs().await,
+            StoreBackend::Postgres(s) => s.list_runs().await,
         }
     }
 
@@ -89,6 +97,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.put_wake_entry(wake_at_ms, run_id).await,
             StoreBackend::Sqlite(s) => s.put_wake_entry(wake_at_ms, run_id).await,
             StoreBackend::S3(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Postgres(s) => s.put_wake_entry(wake_at_ms, run_id).await,
         }
     }
 
@@ -97,6 +106,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
             StoreBackend::Sqlite(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
             StoreBackend::S3(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Postgres(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
         }
     }
 
@@ -105,6 +115,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.list_due_runs(now_ms, limit).await,
             StoreBackend::Sqlite(s) => s.list_due_runs(now_ms, limit).await,
             StoreBackend::S3(s) => s.list_due_runs(now_ms, limit).await,
+            StoreBackend::Postgres(s) => s.list_due_runs(now_ms, limit).await,
         }
     }
 
@@ -113,6 +124,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.delete_run(run_id).await,
             StoreBackend::Sqlite(s) => s.delete_run(run_id).await,
             StoreBackend::S3(s) => s.delete_run(run_id).await,
+            StoreBackend::Postgres(s) => s.delete_run(run_id).await,
         }
     }
 
@@ -121,6 +133,16 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.list_blobs().await,
             StoreBackend::Sqlite(s) => s.list_blobs().await,
             StoreBackend::S3(s) => s.list_blobs().await,
+            StoreBackend::Postgres(s) => s.list_blobs().await,
+        }
+    }
+
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        match self {
+            StoreBackend::Memory(s) => s.list_blobs_with_timestamps().await,
+            StoreBackend::Sqlite(s) => s.list_blobs_with_timestamps().await,
+            StoreBackend::S3(s) => s.list_blobs_with_timestamps().await,
+            StoreBackend::Postgres(s) => s.list_blobs_with_timestamps().await,
         }
     }
 
@@ -129,6 +151,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.delete_blob(hash).await,
             StoreBackend::Sqlite(s) => s.delete_blob(hash).await,
             StoreBackend::S3(s) => s.delete_blob(hash).await,
+            StoreBackend::Postgres(s) => s.delete_blob(hash).await,
         }
     }
 }
@@ -188,11 +211,15 @@ fn err_json(err: &ForkstepError) -> *mut c_char {
     }))
 }
 
-fn open_backend(store_uri: &str) -> Result<StoreBackend> {
+fn open_backend(rt: &Runtime, store_uri: &str) -> Result<StoreBackend> {
     if store_uri == "memory://" || store_uri == ":memory:" {
         Ok(StoreBackend::Memory(MemoryStore::new()))
     } else if store_uri.starts_with("s3://") {
         Ok(StoreBackend::S3(S3Store::from_uri(store_uri)?))
+    } else if store_uri.starts_with("postgres://") || store_uri.starts_with("postgresql://") {
+        Ok(StoreBackend::Postgres(
+            rt.block_on(PostgresStore::connect(store_uri))?,
+        ))
     } else {
         Ok(StoreBackend::Sqlite(SqliteStore::open(store_uri)?))
     }
@@ -228,16 +255,16 @@ pub extern "C" fn fs_runner_new(store_uri: *const c_char, config_json: *const c_
             }
         }
     }
-    let backend = match open_backend(uri) {
-        Ok(b) => b,
-        Err(_) => return std::ptr::null_mut(),
-    };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
     {
         Ok(r) => Arc::new(r),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let backend = match open_backend(&rt, uri) {
+        Ok(b) => b,
         Err(_) => return std::ptr::null_mut(),
     };
     let runner = Runner::new(backend, cfg);
@@ -351,7 +378,10 @@ pub extern "C" fn fs_session_complete_step(
         .rt
         .block_on(s.session.complete_step(sk, seq, raw, started_at_ms, attempt, None))
     {
-        Ok(()) => to_c_json(serde_json::json!({ "ok": true })),
+        Ok(effective) => to_c_json(serde_json::json!({
+            "ok": true,
+            "payload_b64": B64.encode(effective),
+        })),
         Err(e) => err_json(&e),
     }
 }
@@ -643,12 +673,19 @@ pub extern "C" fn fs_runner_delete(
 }
 
 #[no_mangle]
-pub extern "C" fn fs_runner_gc_blobs(runner: *mut FsRunner) -> *mut c_char {
+pub extern "C" fn fs_runner_gc_blobs(runner: *mut FsRunner, min_age_ms: i64) -> *mut c_char {
     if runner.is_null() {
         return err_json(&ForkstepError::InvalidArgument("null runner".into()));
     }
     let r = unsafe { &*runner };
-    match r.rt.block_on(r.runner.gc_blobs()) {
+    let fut = async {
+        if min_age_ms < 0 {
+            r.runner.gc_blobs().await
+        } else {
+            r.runner.gc_blobs_with_grace(min_age_ms).await
+        }
+    };
+    match r.rt.block_on(fut) {
         Ok(report) => to_c_json(serde_json::json!({ "ok": true, "report": report })),
         Err(e) => err_json(&e),
     }

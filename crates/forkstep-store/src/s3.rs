@@ -361,6 +361,17 @@ impl TapeStore for S3Store {
     }
 
     async fn list_blobs(&self) -> Result<Vec<String>> {
+        let mut out: Vec<String> = self
+            .list_blobs_with_timestamps()
+            .await?
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
         let prefix = self.key("blobs");
         let metas = self
             .store
@@ -372,11 +383,14 @@ impl TapeStore for S3Store {
         for meta in metas {
             if let Some(fname) = meta.location.filename() {
                 if let Some(hash) = fname.strip_suffix(".blob") {
-                    out.push(hash.to_string());
+                    out.push((
+                        hash.to_string(),
+                        Some(meta.last_modified.timestamp_millis()),
+                    ));
                 }
             }
         }
-        out.sort();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 

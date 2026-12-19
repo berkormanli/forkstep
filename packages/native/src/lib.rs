@@ -8,7 +8,7 @@ use forkstep_engine::{
     FailDecision, ForkOptions, ReplayMode, RetryPolicy, RunSession, Runner, RunnerConfig,
     StepDecision, StepSelector,
 };
-use forkstep_store::{MemoryStore, S3Store, SqliteStore, TapeStore};
+use forkstep_store::{MemoryStore, PostgresStore, S3Store, SqliteStore, TapeStore};
 use napi_derive::napi;
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -17,6 +17,7 @@ enum StoreBackend {
     Memory(MemoryStore),
     Sqlite(SqliteStore),
     S3(S3Store),
+    Postgres(PostgresStore),
 }
 
 #[async_trait::async_trait]
@@ -26,6 +27,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.get_head(run_id).await,
             StoreBackend::Sqlite(s) => s.get_head(run_id).await,
             StoreBackend::S3(s) => s.get_head(run_id).await,
+            StoreBackend::Postgres(s) => s.get_head(run_id).await,
         }
     }
     async fn put_head_cas(
@@ -37,6 +39,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.put_head_cas(head, expected_etag).await,
             StoreBackend::Sqlite(s) => s.put_head_cas(head, expected_etag).await,
             StoreBackend::S3(s) => s.put_head_cas(head, expected_etag).await,
+            StoreBackend::Postgres(s) => s.put_head_cas(head, expected_etag).await,
         }
     }
     async fn append_event(&self, run_id: &str, seq: u64, raw_evt_bytes: Vec<u8>) -> Result<()> {
@@ -44,6 +47,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
             StoreBackend::Sqlite(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
             StoreBackend::S3(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
+            StoreBackend::Postgres(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
         }
     }
     async fn load_events(&self, run_id: &str, max_seq: Option<u64>) -> Result<Vec<Vec<u8>>> {
@@ -51,6 +55,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.load_events(run_id, max_seq).await,
             StoreBackend::Sqlite(s) => s.load_events(run_id, max_seq).await,
             StoreBackend::S3(s) => s.load_events(run_id, max_seq).await,
+            StoreBackend::Postgres(s) => s.load_events(run_id, max_seq).await,
         }
     }
     async fn put_blob(&self, hash: &str, raw_len: u64, data_zstd: Vec<u8>) -> Result<()> {
@@ -58,6 +63,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.put_blob(hash, raw_len, data_zstd).await,
             StoreBackend::Sqlite(s) => s.put_blob(hash, raw_len, data_zstd).await,
             StoreBackend::S3(s) => s.put_blob(hash, raw_len, data_zstd).await,
+            StoreBackend::Postgres(s) => s.put_blob(hash, raw_len, data_zstd).await,
         }
     }
     async fn get_blob(&self, hash: &str) -> Result<Option<Vec<u8>>> {
@@ -65,6 +71,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.get_blob(hash).await,
             StoreBackend::Sqlite(s) => s.get_blob(hash).await,
             StoreBackend::S3(s) => s.get_blob(hash).await,
+            StoreBackend::Postgres(s) => s.get_blob(hash).await,
         }
     }
     async fn list_runs(&self) -> Result<Vec<String>> {
@@ -72,6 +79,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.list_runs().await,
             StoreBackend::Sqlite(s) => s.list_runs().await,
             StoreBackend::S3(s) => s.list_runs().await,
+            StoreBackend::Postgres(s) => s.list_runs().await,
         }
     }
     async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
@@ -79,6 +87,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.put_wake_entry(wake_at_ms, run_id).await,
             StoreBackend::Sqlite(s) => s.put_wake_entry(wake_at_ms, run_id).await,
             StoreBackend::S3(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Postgres(s) => s.put_wake_entry(wake_at_ms, run_id).await,
         }
     }
     async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
@@ -86,6 +95,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
             StoreBackend::Sqlite(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
             StoreBackend::S3(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Postgres(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
         }
     }
     async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
@@ -93,6 +103,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.list_due_runs(now_ms, limit).await,
             StoreBackend::Sqlite(s) => s.list_due_runs(now_ms, limit).await,
             StoreBackend::S3(s) => s.list_due_runs(now_ms, limit).await,
+            StoreBackend::Postgres(s) => s.list_due_runs(now_ms, limit).await,
         }
     }
     async fn delete_run(&self, run_id: &str) -> Result<()> {
@@ -100,6 +111,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.delete_run(run_id).await,
             StoreBackend::Sqlite(s) => s.delete_run(run_id).await,
             StoreBackend::S3(s) => s.delete_run(run_id).await,
+            StoreBackend::Postgres(s) => s.delete_run(run_id).await,
         }
     }
     async fn list_blobs(&self) -> Result<Vec<String>> {
@@ -107,6 +119,15 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.list_blobs().await,
             StoreBackend::Sqlite(s) => s.list_blobs().await,
             StoreBackend::S3(s) => s.list_blobs().await,
+            StoreBackend::Postgres(s) => s.list_blobs().await,
+        }
+    }
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        match self {
+            StoreBackend::Memory(s) => s.list_blobs_with_timestamps().await,
+            StoreBackend::Sqlite(s) => s.list_blobs_with_timestamps().await,
+            StoreBackend::S3(s) => s.list_blobs_with_timestamps().await,
+            StoreBackend::Postgres(s) => s.list_blobs_with_timestamps().await,
         }
     }
     async fn delete_blob(&self, hash: &str) -> Result<()> {
@@ -114,6 +135,7 @@ impl TapeStore for StoreBackend {
             StoreBackend::Memory(s) => s.delete_blob(hash).await,
             StoreBackend::Sqlite(s) => s.delete_blob(hash).await,
             StoreBackend::S3(s) => s.delete_blob(hash).await,
+            StoreBackend::Postgres(s) => s.delete_blob(hash).await,
         }
     }
 }
@@ -155,34 +177,61 @@ pub struct NativeSession {
     session: Arc<Mutex<RunSession<StoreBackend>>>,
 }
 
+fn parse_config(config_json: Option<String>) -> napi::Result<RunnerConfig> {
+    let mut cfg = RunnerConfig::default();
+    if let Some(raw) = config_json {
+        if !raw.trim().is_empty() {
+            let p: PartialConfig = serde_json::from_str(&raw)
+                .map_err(|e| napi::Error::from_reason(format!("ERR_INVALID_ARGUMENT::{e}")))?;
+            if let Some(v) = p.inline_threshold_bytes { cfg.inline_threshold_bytes = v; }
+            if let Some(v) = p.lease_ttl_ms { cfg.lease_ttl_ms = v; }
+            if let Some(v) = p.default_retry { cfg.default_retry = v; }
+            if let Some(v) = p.replay_mode { cfg.replay_mode = v; }
+            if let Some(v) = p.compress_events { cfg.compress_events = v; }
+            if let Some(v) = p.worker_id { cfg.worker_id = v; }
+            if let Some(hex) = p.encryption_key_hex {
+                let kid = p.encryption_key_id.unwrap_or_else(|| "default".into());
+                cfg.encryption = Some(forkstep_core::KeyRing::from_hex(kid, &hex).map_err(to_napi_err)?);
+            }
+            if let Some(fields) = p.redact_fields {
+                cfg.redaction = Some(forkstep_core::RedactionPolicy::from_fields(fields));
+            }
+        }
+    }
+    Ok(cfg)
+}
+
 #[napi]
 impl NativeRunner {
     #[napi(constructor)]
     pub fn new(store_uri: String, config_json: Option<String>) -> napi::Result<Self> {
-        let mut cfg = RunnerConfig::default();
-        if let Some(raw) = config_json {
-            if !raw.trim().is_empty() {
-                let p: PartialConfig = serde_json::from_str(&raw)
-                    .map_err(|e| napi::Error::from_reason(format!("ERR_INVALID_ARGUMENT::{e}")))?;
-                if let Some(v) = p.inline_threshold_bytes { cfg.inline_threshold_bytes = v; }
-                if let Some(v) = p.lease_ttl_ms { cfg.lease_ttl_ms = v; }
-                if let Some(v) = p.default_retry { cfg.default_retry = v; }
-                if let Some(v) = p.replay_mode { cfg.replay_mode = v; }
-                if let Some(v) = p.compress_events { cfg.compress_events = v; }
-                if let Some(v) = p.worker_id { cfg.worker_id = v; }
-                if let Some(hex) = p.encryption_key_hex {
-                    let kid = p.encryption_key_id.unwrap_or_else(|| "default".into());
-                    cfg.encryption = Some(forkstep_core::KeyRing::from_hex(kid, &hex).map_err(to_napi_err)?);
-                }
-                if let Some(fields) = p.redact_fields {
-                    cfg.redaction = Some(forkstep_core::RedactionPolicy::from_fields(fields));
-                }
-            }
+        if store_uri.starts_with("postgres://") || store_uri.starts_with("postgresql://") {
+            return Err(napi::Error::from_reason(
+                "ERR_INVALID_ARGUMENT::Postgres connections are async; use `await NativeRunner.connect(uri, configJson)` or `await createRunner({ store: uri })`",
+            ));
         }
+        let cfg = parse_config(config_json)?;
         let backend = if store_uri == "memory://" || store_uri == ":memory:" {
             StoreBackend::Memory(MemoryStore::new())
         } else if store_uri.starts_with("s3://") {
             StoreBackend::S3(S3Store::from_uri(&store_uri).map_err(to_napi_err)?)
+        } else {
+            StoreBackend::Sqlite(SqliteStore::open(&store_uri).map_err(to_napi_err)?)
+        };
+        Ok(Self {
+            runner: Runner::new(backend, cfg),
+        })
+    }
+
+    #[napi(factory)]
+    pub async fn connect(store_uri: String, config_json: Option<String>) -> napi::Result<Self> {
+        let cfg = parse_config(config_json)?;
+        let backend = if store_uri == "memory://" || store_uri == ":memory:" {
+            StoreBackend::Memory(MemoryStore::new())
+        } else if store_uri.starts_with("s3://") {
+            StoreBackend::S3(S3Store::from_uri(&store_uri).map_err(to_napi_err)?)
+        } else if store_uri.starts_with("postgres://") || store_uri.starts_with("postgresql://") {
+            StoreBackend::Postgres(PostgresStore::connect(&store_uri).await.map_err(to_napi_err)?)
         } else {
             StoreBackend::Sqlite(SqliteStore::open(&store_uri).map_err(to_napi_err)?)
         };
@@ -292,8 +341,12 @@ impl NativeRunner {
     }
 
     #[napi]
-    pub async fn gc_blobs(&self) -> napi::Result<String> {
-        let report = self.runner.gc_blobs().await.map_err(to_napi_err)?;
+    pub async fn gc_blobs(&self, min_age_ms: Option<f64>) -> napi::Result<String> {
+        let report = match min_age_ms {
+            Some(ms) => self.runner.gc_blobs_with_grace(ms as i64).await,
+            None => self.runner.gc_blobs().await,
+        }
+        .map_err(to_napi_err)?;
         serde_json::to_string(&report)
             .map_err(|e| napi::Error::from_reason(format!("ERR_STORAGE::{e}")))
     }
@@ -332,14 +385,16 @@ impl NativeSession {
         payload_b64: String,
         started_at_ms: f64,
         attempt: u32,
-    ) -> napi::Result<()> {
+    ) -> napi::Result<String> {
         let raw = B64
             .decode(payload_b64)
             .map_err(|e| napi::Error::from_reason(format!("ERR_INVALID_ARGUMENT::{e}")))?;
         let mut s = self.session.lock().await;
-        s.complete_step(&step_key, seq as u64, raw, started_at_ms as i64, attempt, None)
+        let effective = s
+            .complete_step(&step_key, seq as u64, raw, started_at_ms as i64, attempt, None)
             .await
-            .map_err(to_napi_err)
+            .map_err(to_napi_err)?;
+        Ok(B64.encode(effective))
     }
 
     #[napi]

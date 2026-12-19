@@ -136,7 +136,7 @@ impl WasmR2Store {
         Ok(())
     }
 
-    async fn call_list(&self, prefix: &str) -> Result<Vec<String>> {
+    async fn call_list_objects(&self, prefix: &str) -> Result<Vec<(String, Option<i64>)>> {
         let list_fn: js_sys::Function = Reflect::get(&self.bucket, &JsValue::from_str("list"))
             .map_err(|e| ForkstepError::Storage(format!("r2.list missing: {e:?}")))?
             .dyn_into()
@@ -154,16 +154,38 @@ impl WasmR2Store {
         let objects = Reflect::get(&res, &JsValue::from_str("objects"))
             .map_err(|e| ForkstepError::Storage(format!("r2.list objects missing: {e:?}")))?;
         let arr = Array::from(&objects);
-        let mut keys = Vec::new();
+        let mut out = Vec::new();
         for i in 0..arr.length() {
             let item = arr.get(i);
             if let Ok(k) = Reflect::get(&item, &JsValue::from_str("key")) {
                 if let Some(s) = k.as_string() {
-                    keys.push(s);
+                    let uploaded_ms = Reflect::get(&item, &JsValue::from_str("uploaded"))
+                        .ok()
+                        .and_then(|u| {
+                            if u.is_null() || u.is_undefined() {
+                                return None;
+                            }
+                            if let Some(d) = u.dyn_ref::<js_sys::Date>() {
+                                let t = d.get_time();
+                                if t.is_finite() { Some(t as i64) } else { None }
+                            } else {
+                                None
+                            }
+                        });
+                    out.push((s, uploaded_ms));
                 }
             }
         }
-        Ok(keys)
+        Ok(out)
+    }
+
+    async fn call_list(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self
+            .call_list_objects(prefix)
+            .await?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
     }
 }
 
@@ -307,16 +329,27 @@ impl TapeStore for WasmR2Store {
     }
 
     async fn list_blobs(&self) -> Result<Vec<String>> {
+        let mut out: Vec<String> = self
+            .list_blobs_with_timestamps()
+            .await?
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
         let prefix = self.key("blobs/");
         let mut out = Vec::new();
-        for k in self.call_list(&prefix).await? {
+        for (k, uploaded_ms) in self.call_list_objects(&prefix).await? {
             if let Some(fname) = k.rsplit('/').next() {
                 if let Some(h) = fname.strip_suffix(".blob") {
-                    out.push(h.to_string());
+                    out.push((h.to_string(), uploaded_ms));
                 }
             }
         }
-        out.sort();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
@@ -406,6 +439,12 @@ impl TapeStore for WasmBackend {
         match self {
             WasmBackend::Memory(s) => s.list_blobs().await,
             WasmBackend::R2(s) => s.list_blobs().await,
+        }
+    }
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        match self {
+            WasmBackend::Memory(s) => s.list_blobs_with_timestamps().await,
+            WasmBackend::R2(s) => s.list_blobs_with_timestamps().await,
         }
     }
     async fn delete_blob(&self, hash: &str) -> Result<()> {
@@ -594,8 +633,12 @@ impl WasmRunner {
     }
 
     #[wasm_bindgen(js_name = "gcBlobs")]
-    pub async fn gc_blobs(&self) -> std::result::Result<String, JsValue> {
-        let report = self.runner.gc_blobs().await.map_err(js_err)?;
+    pub async fn gc_blobs(&self, min_age_ms: Option<f64>) -> std::result::Result<String, JsValue> {
+        let report = match min_age_ms {
+            Some(ms) => self.runner.gc_blobs_with_grace(ms as i64).await,
+            None => self.runner.gc_blobs().await,
+        }
+        .map_err(js_err)?;
         serde_json::to_string(&report)
             .map_err(|e| JsValue::from_str(&format!("ERR_STORAGE::{e}")))
     }
@@ -633,14 +676,16 @@ impl WasmSession {
         payload_b64: String,
         started_at_ms: f64,
         attempt: u32,
-    ) -> std::result::Result<(), JsValue> {
+    ) -> std::result::Result<String, JsValue> {
         let raw = B64
             .decode(payload_b64)
             .map_err(|e| JsValue::from_str(&format!("ERR_INVALID_ARGUMENT::{e}")))?;
-        self.session
+        let effective = self
+            .session
             .complete_step(&step_key, seq as u64, raw, started_at_ms as i64, attempt, None)
             .await
-            .map_err(js_err)
+            .map_err(js_err)?;
+        Ok(B64.encode(effective))
     }
 
     #[wasm_bindgen(js_name = "failStep")]

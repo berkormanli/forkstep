@@ -41,8 +41,10 @@ CREATE TABLE IF NOT EXISTS _fs_events (
 CREATE TABLE IF NOT EXISTS _fs_blobs (
   hash       TEXT PRIMARY KEY,
   raw_len    BIGINT NOT NULL,
-  data_zstd  BYTEA NOT NULL
+  data_zstd  BYTEA NOT NULL,
+  created_at BIGINT NOT NULL DEFAULT 0
 );
+ALTER TABLE _fs_blobs ADD COLUMN IF NOT EXISTS created_at BIGINT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS _fs_wake_index (
   wake_at_ms  BIGINT NOT NULL,
@@ -360,11 +362,12 @@ impl TapeStore for PostgresStore {
     async fn put_blob(&self, hash: &str, raw_len: u64, data_zstd: Vec<u8>) -> Result<()> {
         let client = self.client.lock().await;
         let rl = raw_len as i64;
+        let created_at = crate::wall_clock_ms();
         client
             .execute(
-                "INSERT INTO _fs_blobs (hash, raw_len, data_zstd) VALUES ($1, $2, $3)
+                "INSERT INTO _fs_blobs (hash, raw_len, data_zstd, created_at) VALUES ($1, $2, $3, $4)
                  ON CONFLICT (hash) DO NOTHING",
-                &[&hash, &rl, &data_zstd],
+                &[&hash, &rl, &data_zstd, &created_at],
             )
             .await
             .map_err(|e| ForkstepError::Storage(format!("postgres put_blob error: {e}")))?;
@@ -458,6 +461,18 @@ impl TapeStore for PostgresStore {
             .await
             .map_err(|e| ForkstepError::Storage(format!("postgres list_blobs error: {e}")))?;
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query("SELECT hash, created_at FROM _fs_blobs ORDER BY hash ASC", &[])
+            .await
+            .map_err(|e| ForkstepError::Storage(format!("postgres list_blobs error: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<_, String>(0), Some(r.get::<_, i64>(1))))
+            .collect())
     }
 
     async fn delete_blob(&self, hash: &str) -> Result<()> {

@@ -70,10 +70,10 @@ const alt = await runner.fork("research-agent-42", {
 | Runtime | Package | Storage Backends |
 | :--- | :--- | :--- |
 | **Rust** | `forkstep` | Local SQLite, PostgreSQL (`postgres`), S3/R2 (`object_store`), Memory |
-| **Node / Bun / Deno** | `forkstep` (`@forkstep/native`) | Local SQLite, S3/R2, Memory |
+| **Node / Bun / Deno** | `forkstep` (`@forkstep/native`) | Local SQLite, PostgreSQL (`postgres://`), S3/R2, Memory |
 | **Cloudflare Workers** | `forkstep` (`@forkstep/wasm`) | Native `R2Bucket` / Durable Object SQLite |
-| **Python** | `forkstep` | PyO3 / Maturin wheels + `ctypes` FFI (sync + `asyncio`) |
-| **Go** | `github.com/berkormanli/forkstep/bindings/go` | CGO (`forkstep-ffi`) |
+| **Python** | `forkstep` | Local SQLite, PostgreSQL (`postgres://`), S3/R2, Memory (PyO3 / `ctypes` FFI) |
+| **Go** | `github.com/berkormanli/forkstep/bindings/go` | Local SQLite, PostgreSQL (`postgres://`), S3/R2, Memory (CGO `forkstep-ffi`) |
 
 ---
 
@@ -102,11 +102,11 @@ pip install ./bindings/python
 ## New in v0.2.0
 
 - **Signal timeouts & wake index:** `waitForSignal(name, timeoutMs)` now enforces deadlines (`ERR_SIGNAL_TIMEOUT`) via a persistent wake index (`put_wake_entry` / `delete_wake_entry` / `list_due_runs`) and `WakePoller`.
-- **Lifecycle, retention & GC:** `cancel()`, `delete(runId, force)`, `pruneRuns(policy)`, and `gcBlobs()` (CLI: `forkstep due|cancel|delete|gc`).
+- **Lifecycle, retention & safe blob GC:** `cancel()`, `delete(runId, force)`, `pruneRuns(policy)`, and `gcBlobs()` with a 10-minute default grace period (`skipped_recent_blobs`), pre-scan blob snapshotting, and immediate abort on undecodable events (`ERR_CORRUPT_TAPE`) (CLI: `forkstep due|cancel|delete|gc [--min-age-ms N]`).
 - **Parallel steps:** Order-independent concurrent execution via `ctx.parallel(group, tasks)` with partial crash recovery on resume.
 - **Workflow versioning:** `ctx.version(changeId, min, max)` lets you evolve strict-replay workflows without breaking legacy tapes.
-- **PostgreSQL store:** `PostgresStore` (`postgres` feature) with automatic schema bootstrap and transactional `etag_version` CAS fencing.
-- **Payload encryption & redaction:** WASM-portable `XChaCha20-Poly1305` (`FSE1`) with `KeyRing` rotation and recursive CBOR/JSON `RedactionPolicy`.
+- **PostgreSQL store:** `PostgresStore` (`postgres://` / `postgresql://`) with automatic schema bootstrap and transactional `etag_version` CAS fencing across Rust, Node/Bun (`@forkstep/native`), CLI, Python, and Go.
+- **Payload encryption & deterministic redaction:** WASM-portable `XChaCha20-Poly1305` (`FSE1`) with `KeyRing` rotation and recursive CBOR/JSON `RedactionPolicy` returning the redacted value identically on both live execution and replay.
 - **TS SDK `listRuns()`** and full **Bun** test coverage (`pnpm --filter forkstep test:bun`).
 - **Decoder fuzzing:** `proptest` fuzz suite in `crates/forkstep-core/tests/fuzz_decoders.rs` and `cargo-fuzz` targets under `fuzz/`.
 
@@ -116,12 +116,12 @@ pip install ./bindings/python
 
 - **Stability:** **Beta (`v0.2.0`)**. The `FSK1` wire format (`SPEC_VERSION = 1`) and core deterministic replay semantics are stable for backward-compatible reads; minor API adjustments may occur prior to `1.0.0`.
 - **Known limits:**
-  - `SqliteStore` targets single-writer/embedded or WAL local deployments; for multi-node contention use `PostgresStore` or `S3Store` (with strong conditional `If-Match` / `If-None-Match` support).
-  - `PostgresStore` is currently exposed via Rust (`forkstep-store` / `forkstep` with `--features postgres`); FFI/Node/Python/Go bindings currently accept `memory://`, SQLite paths, and `s3://` URIs.
+  - `SqliteStore` targets single-writer/embedded or WAL local deployments; for multi-node contention use `PostgresStore` (`postgres://` / `postgresql://`) or `S3Store` (with strong conditional `If-Match` / `If-None-Match` support).
   - `Parallel` steps execute concurrently inside a single worker isolate/process and commit branch outputs independently; child branches cannot suspend via `sleep`/`waitForSignal` inside a parallel fan-out block.
-  - `gc_blobs()` performs a mark-and-sweep scan over all runs and should not race concurrently with active writers deleting/creating runs referencing newly written blobs.
+  - `gc_blobs()` defaults to a 10-minute grace period (`DEFAULT_BLOB_GC_MIN_AGE_MS`) and aborts with `ERR_CORRUPT_TAPE` if any tape event cannot be decoded; passing `min_age_ms = 0` is only safe when no concurrent writers are uploading blobs.
+  - `RedactionPolicy` applies before recording and returns the redacted value on both live execution and replay so determinism holds; use `KeyRing` encryption alone if callers must read unredacted values on live and replayed runs.
   - Go CGO bindings require `libforkstep_ffi` on the dynamic linker path (`DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` or system lib dir).
-  - `FSE1` payload encryption derives a deterministic 24-byte nonce via keyed BLAKE3 over `run_id:step_key` + plaintext hash; this keeps replays deterministic and idempotent, and requires rotating keys with `KeyRing` rather than reusing keys across unrelated namespaces.
+  - `FSE1` payload encryption derives a deterministic 24-byte nonce via keyed BLAKE3 over `run_id:step_key` + plaintext hash; this prevents nonce reuse for distinct payloads while keeping replays deterministic and idempotent. Rotate keys with `KeyRing` rather than reusing keys across unrelated namespaces.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for release history and [`LICENSE`](LICENSE) for MIT licensing terms.
 

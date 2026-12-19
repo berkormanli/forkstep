@@ -16,9 +16,9 @@
 
 pub use forkstep_core::*;
 pub use forkstep_engine::{
-    AncestryLink, Clock, ForkHandle, ForkOptions, GcReport, MockClock, PruneReport, ReplayMode,
-    RetentionPolicy, RetryPolicy, RunTrace, Runner, StepOptions, StepSelector, SystemClock,
-    TraceStep, WakePoller, WorkflowContext,
+    AncestryLink, Clock, ForkHandle, ForkOptions, GcReport, MockClock, PollReport, PruneReport,
+    ReplayMode, RetentionPolicy, RetryPolicy, RunTrace, Runner, StepOptions, StepSelector,
+    SystemClock, TraceStep, WakePoller, WorkflowContext, DEFAULT_BLOB_GC_MIN_AGE_MS,
 };
 #[cfg(feature = "postgres")]
 pub use forkstep_store::PostgresStore;
@@ -231,6 +231,16 @@ impl TapeStore for AnyStore {
             AnyStore::S3(s) => s.list_blobs().await,
             #[cfg(feature = "postgres")]
             AnyStore::Postgres(s) => s.list_blobs().await,
+        }
+    }
+
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        match self {
+            AnyStore::Memory(s) => s.list_blobs_with_timestamps().await,
+            AnyStore::Sqlite(s) => s.list_blobs_with_timestamps().await,
+            AnyStore::S3(s) => s.list_blobs_with_timestamps().await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.list_blobs_with_timestamps().await,
         }
     }
 

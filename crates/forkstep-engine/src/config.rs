@@ -103,11 +103,15 @@ pub struct PruneReport {
     pub skipped_with_children: Vec<String>,
 }
 
-/// Summary returned by `Runner::gc_blobs`.
+/// Default grace period (10 minutes) before `gc_blobs` deletes unreferenced blobs.
+pub const DEFAULT_BLOB_GC_MIN_AGE_MS: i64 = 10 * 60 * 1000;
+
+/// Summary returned by `Runner::gc_blobs` / `Runner::gc_blobs_with_grace`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcReport {
     pub scanned_blobs: usize,
     pub retained_blobs: usize,
+    pub skipped_recent_blobs: usize,
     pub deleted_blobs: Vec<String>,
 }
 

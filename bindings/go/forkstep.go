@@ -39,9 +39,10 @@ type RunnerConfig struct {
 }
 
 type GcReport struct {
-	ScannedBlobs  uint64   `json:"scanned_blobs"`
-	RetainedBlobs uint64   `json:"retained_blobs"`
-	DeletedBlobs  []string `json:"deleted_blobs"`
+	ScannedBlobs       uint64   `json:"scanned_blobs"`
+	RetainedBlobs      uint64   `json:"retained_blobs"`
+	SkippedRecentBlobs uint64   `json:"skipped_recent_blobs"`
+	DeletedBlobs       []string `json:"deleted_blobs"`
 }
 
 type RetryPolicy struct {
@@ -220,8 +221,22 @@ func Step[T any](ctx *Context, name string, fn func() (T, error)) (T, error) {
 			}
 			cB64 := C.CString(base64.StdEncoding.EncodeToString(raw))
 			defer C.free(unsafe.Pointer(cB64))
-			_, err = takeJSON(C.fs_session_complete_step(ctx.ptr, cKey, C.uint64_t(seq), cB64, C.int64_t(started), C.uint32_t(attempt)))
-			return val, err
+			cres, err := takeJSON(C.fs_session_complete_step(ctx.ptr, cKey, C.uint64_t(seq), cB64, C.int64_t(started), C.uint32_t(attempt)))
+			if err != nil {
+				return zero, err
+			}
+			if eb64, ok := cres["payload_b64"].(string); ok && eb64 != "" {
+				eb, decErr := base64.StdEncoding.DecodeString(eb64)
+				if decErr != nil {
+					return zero, decErr
+				}
+				var effective T
+				if umErr := json.Unmarshal(eb, &effective); umErr != nil {
+					return zero, umErr
+				}
+				return effective, nil
+			}
+			return val, nil
 		}
 		cCode := C.CString("ERR_STEP_FAILED")
 		cMsg := C.CString(fnErr.Error())
@@ -366,12 +381,26 @@ func Parallel[T any](ctx *Context, groupName string, tasks map[string]func() (T,
 			cKey := C.CString(stepKey)
 			cB64 := C.CString(base64.StdEncoding.EncodeToString(raw))
 			mu.Lock()
-			_, cErr := takeJSON(C.fs_session_complete_step(ctx.ptr, cKey, C.uint64_t(uint64(seqF)), cB64, C.int64_t(int64(startedF)), 1))
+			cres, cErr := takeJSON(C.fs_session_complete_step(ctx.ptr, cKey, C.uint64_t(uint64(seqF)), cB64, C.int64_t(int64(startedF)), 1))
 			mu.Unlock()
 			C.free(unsafe.Pointer(cKey))
 			C.free(unsafe.Pointer(cB64))
 			if cErr != nil {
 				outcomes <- branchOutcome{name: branchName, err: cErr}
+				return
+			}
+			if eb64, ok := cres["payload_b64"].(string); ok && eb64 != "" {
+				eb, decErr := base64.StdEncoding.DecodeString(eb64)
+				if decErr != nil {
+					outcomes <- branchOutcome{name: branchName, err: decErr}
+					return
+				}
+				var effective T
+				if umErr := json.Unmarshal(eb, &effective); umErr != nil {
+					outcomes <- branchOutcome{name: branchName, err: umErr}
+					return
+				}
+				outcomes <- branchOutcome{name: branchName, val: effective}
 				return
 			}
 			outcomes <- branchOutcome{name: branchName, val: val}
@@ -509,7 +538,11 @@ func (r *Runner) Delete(runID string, force bool) error {
 }
 
 func (r *Runner) GCBlobs() (*GcReport, error) {
-	res, err := takeJSON(C.fs_runner_gc_blobs(r.ptr))
+	return r.GCBlobsWithGrace(-1)
+}
+
+func (r *Runner) GCBlobsWithGrace(minAgeMs int64) (*GcReport, error) {
+	res, err := takeJSON(C.fs_runner_gc_blobs(r.ptr, C.int64_t(minAgeMs)))
 	if err != nil {
 		return nil, err
 	}

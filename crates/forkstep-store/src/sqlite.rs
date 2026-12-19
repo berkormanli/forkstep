@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS _fs_events (
 CREATE TABLE IF NOT EXISTS _fs_blobs (
   hash       TEXT PRIMARY KEY,
   raw_len    INTEGER NOT NULL,
-  data_zstd  BLOB NOT NULL
+  data_zstd  BLOB NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS _fs_wake_index (
@@ -83,8 +84,12 @@ impl SqliteStore {
             .map_err(|e| ForkstepError::Storage(format!("sqlite pragma error: {e}")))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| ForkstepError::Storage(format!("sqlite schema error: {e}")))?;
-        // Safe migration for databases created before wake_at_ms was added
+        // Safe migrations for databases created before wake_at_ms / blob created_at were added
         let _ = conn.execute("ALTER TABLE _fs_runs ADD COLUMN wake_at_ms INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE _fs_blobs ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -417,9 +422,10 @@ impl TapeStore for SqliteStore {
             .conn
             .lock()
             .map_err(|_| ForkstepError::Storage("sqlite lock poisoned".into()))?;
+        let created_at = crate::wall_clock_ms();
         conn.execute(
-            "INSERT OR IGNORE INTO _fs_blobs (hash, raw_len, data_zstd) VALUES (?1, ?2, ?3)",
-            params![hash, raw_len as i64, data_zstd],
+            "INSERT OR IGNORE INTO _fs_blobs (hash, raw_len, data_zstd, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash, raw_len as i64, data_zstd, created_at],
         )
         .map_err(|e| ForkstepError::Storage(format!("sqlite put_blob error: {e}")))?;
         Ok(())
@@ -539,6 +545,25 @@ impl TapeStore for SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(|e| ForkstepError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    async fn list_blobs_with_timestamps(&self) -> Result<Vec<(String, Option<i64>)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ForkstepError::Storage("sqlite lock poisoned".into()))?;
+        let mut stmt = conn
+            .prepare("SELECT hash, created_at FROM _fs_blobs ORDER BY hash ASC")
+            .map_err(|e| ForkstepError::Storage(format!("sqlite list_blobs error: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| ForkstepError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (h, ts) = row.map_err(|e| ForkstepError::Storage(e.to_string()))?;
+            out.push((h, Some(ts)));
         }
         Ok(out)
     }

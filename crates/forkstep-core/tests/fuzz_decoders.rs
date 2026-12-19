@@ -68,8 +68,17 @@ proptest! {
         let idx = flip_idx % encoded.len();
         encoded[idx] ^= flip_mask;
         let res = decode_event(&encoded);
-        prop_assert!(res.is_err());
-        prop_assert_eq!(res.unwrap_err().code(), "ERR_CORRUPT_TAPE");
+        if idx < forkstep_core::EVT_HEADER_LEN || !compress {
+            prop_assert!(res.is_err());
+            prop_assert_eq!(res.unwrap_err().code(), "ERR_CORRUPT_TAPE");
+        } else {
+            // A bit flip in zstd framing metadata (e.g. Window_Descriptor) may still
+            // decompress cleanly; CRC-32C must guarantee zero silent data corruption.
+            match res {
+                Ok(decoded) => prop_assert_eq!(decoded, ev),
+                Err(err) => prop_assert_eq!(err.code(), "ERR_CORRUPT_TAPE"),
+            }
+        }
     }
 
     #[test]

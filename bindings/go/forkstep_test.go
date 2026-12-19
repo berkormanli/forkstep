@@ -332,8 +332,8 @@ func Test6TimeoutWakeLifecycleParallelVersionAndPrivacy(t *testing.T) {
 	if atomic.LoadInt32(&aCalls) != 1 || atomic.LoadInt32(&bCalls) != 2 {
 		t.Fatalf("unexpected call counts: a=%d b=%d", aCalls, bCalls)
 	}
-	if res["a"]["api_key"] != "[REDACTED]" {
-		t.Fatalf("expected api_key to be redacted, got %+v", res["a"])
+	if res["a"]["api_key"] != "[REDACTED]" || res["b"]["api_key"] != "[REDACTED]" {
+		t.Fatalf("expected api_key to be redacted on BOTH live and replayed branches, got a=%+v b=%+v", res["a"], res["b"])
 	}
 
 	// cancel, delete, list_runs, gc_blobs
@@ -367,9 +367,16 @@ func Test6TimeoutWakeLifecycleParallelVersionAndPrivacy(t *testing.T) {
 	if err := runner.Delete("go-gc", false); err != nil {
 		t.Fatalf("Delete go-gc failed: %v", err)
 	}
-	rep, err := runner.GCBlobs()
+	repGrace, err := runner.GCBlobs()
 	if err != nil {
-		t.Fatalf("GCBlobs failed: %v", err)
+		t.Fatalf("GCBlobs grace failed: %v", err)
+	}
+	if len(repGrace.DeletedBlobs) != 0 || repGrace.SkippedRecentBlobs < 1 {
+		t.Fatalf("expected default grace GC to skip fresh blob, got %+v", repGrace)
+	}
+	rep, err := runner.GCBlobsWithGrace(0)
+	if err != nil {
+		t.Fatalf("GCBlobsWithGrace(0) failed: %v", err)
 	}
 	if len(rep.DeletedBlobs) < 1 {
 		t.Fatalf("expected at least 1 deleted blob, got %+v", rep)

@@ -1,19 +1,19 @@
 use std::env;
 use std::process::ExitCode;
 
-use forkstep_engine::{RunTrace, Runner, RunnerConfig};
-use forkstep_store::{S3Store, SqliteStore};
+use forkstep_engine::{RunTrace, Runner, RunnerConfig, DEFAULT_BLOB_GC_MIN_AGE_MS};
+use forkstep_store::{PostgresStore, S3Store, SqliteStore};
 
 fn usage() {
     eprintln!(
         "forkstep — Durable execution & time-travel replay inspector\n\n\
          USAGE:\n\
-         \tforkstep inspect <run_id> --store <path|s3://...> [--json]\n\
-         \tforkstep list --store <path|s3://...> [--json]\n\
-         \tforkstep due --store <path|s3://...> [--limit N] [--json]\n\
-         \tforkstep cancel <run_id> --store <path|s3://...> [--reason TEXT]\n\
-         \tforkstep delete <run_id> --store <path|s3://...> [--force]\n\
-         \tforkstep gc --store <path|s3://...> [--json]\n"
+         \tforkstep inspect <run_id> --store <path|s3://...|postgres://...> [--json]\n\
+         \tforkstep list --store <path|s3://...|postgres://...> [--json]\n\
+         \tforkstep due --store <path|s3://...|postgres://...> [--limit N] [--json]\n\
+         \tforkstep cancel <run_id> --store <path|s3://...|postgres://...> [--reason TEXT]\n\
+         \tforkstep delete <run_id> --store <path|s3://...|postgres://...> [--force]\n\
+         \tforkstep gc --store <path|s3://...|postgres://...> [--min-age-ms N] [--json]\n"
     );
 }
 
@@ -79,6 +79,7 @@ async fn run_cmd(args: &[String]) -> Result<(), String> {
     let mut force = false;
     let mut reason: Option<String> = None;
     let mut limit: usize = 100;
+    let mut min_age_ms: i64 = DEFAULT_BLOB_GC_MIN_AGE_MS;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -105,6 +106,15 @@ async fn run_cmd(args: &[String]) -> Result<(), String> {
                 }
                 limit = args[i].parse().map_err(|_| "--limit must be a positive integer".to_string())?;
             }
+            "--min-age-ms" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--min-age-ms requires a value".into());
+                }
+                min_age_ms = args[i]
+                    .parse()
+                    .map_err(|_| "--min-age-ms must be a non-negative integer".to_string())?;
+            }
             "--force" => force = true,
             "--json" => json_mode = true,
             "--help" | "-h" => {
@@ -119,14 +129,19 @@ async fn run_cmd(args: &[String]) -> Result<(), String> {
     if store_uri.starts_with("s3://") {
         let store = S3Store::from_uri(&store_uri).map_err(|e| e.to_string())?;
         let runner = Runner::new(store, RunnerConfig::default());
-        exec_with_runner(cmd, &positional, json_mode, force, reason.as_deref(), limit, &runner).await
+        exec_with_runner(cmd, &positional, json_mode, force, reason.as_deref(), limit, min_age_ms, &runner).await
+    } else if store_uri.starts_with("postgres://") || store_uri.starts_with("postgresql://") {
+        let store = PostgresStore::connect(&store_uri).await.map_err(|e| e.to_string())?;
+        let runner = Runner::new(store, RunnerConfig::default());
+        exec_with_runner(cmd, &positional, json_mode, force, reason.as_deref(), limit, min_age_ms, &runner).await
     } else {
         let store = SqliteStore::open(&store_uri).map_err(|e| e.to_string())?;
         let runner = Runner::new(store, RunnerConfig::default());
-        exec_with_runner(cmd, &positional, json_mode, force, reason.as_deref(), limit, &runner).await
+        exec_with_runner(cmd, &positional, json_mode, force, reason.as_deref(), limit, min_age_ms, &runner).await
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exec_with_runner<S: forkstep_store::TapeStore + 'static>(
     cmd: &str,
     positional: &[String],
@@ -134,6 +149,7 @@ async fn exec_with_runner<S: forkstep_store::TapeStore + 'static>(
     force: bool,
     reason: Option<&str>,
     limit: usize,
+    min_age_ms: i64,
     runner: &Runner<S>,
 ) -> Result<(), String> {
     match cmd {
@@ -189,14 +205,18 @@ async fn exec_with_runner<S: forkstep_store::TapeStore + 'static>(
             Ok(())
         }
         "gc" => {
-            let report = runner.gc_blobs().await.map_err(|e| e.to_string())?;
+            let report = runner
+                .gc_blobs_with_grace(min_age_ms)
+                .await
+                .map_err(|e| e.to_string())?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
                 println!(
-                    "scanned={} retained={} deleted={}",
+                    "scanned={} retained={} skipped_recent={} deleted={}",
                     report.scanned_blobs,
                     report.retained_blobs,
+                    report.skipped_recent_blobs,
                     report.deleted_blobs.len()
                 );
             }

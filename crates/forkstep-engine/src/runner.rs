@@ -15,7 +15,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{
     ForkHandle, ForkOptions, GcReport, PruneReport, RetentionPolicy, RunnerConfig, StepOptions,
-    StepSelector,
+    StepSelector, DEFAULT_BLOB_GC_MIN_AGE_MS,
 };
 use crate::session::{resolve_ancestry_events, FailDecision, RunSession, StepDecision};
 use crate::trace::{RunTrace, TraceStep};
@@ -419,8 +419,53 @@ impl<S: TapeStore + 'static> Runner<S> {
         Ok(report)
     }
 
-    /// Garbage-collect unreferenced blobs across all surviving runs and fork overrides.
+    /// Defer a failing due suspended run forward in the wake index so it cannot starve other due runs.
+    pub(crate) async fn defer_due_wake(&self, run_id: &str, backoff_ms: i64) -> Result<()> {
+        let Some((mut head, etag)) = self.store.get_head(run_id).await? else {
+            return Ok(());
+        };
+        if head.status != RunStatus::Suspended {
+            if let Some(w) = head.wake_at_ms {
+                let _ = self.store.delete_wake_entry(w, run_id).await;
+            }
+            return Ok(());
+        }
+        let now = self.clock.now_ms();
+        let prev_wake = head.wake_at_ms;
+        if let Some(w) = prev_wake {
+            if w > now {
+                return Ok(());
+            }
+        }
+        let next_wake = now.saturating_add(backoff_ms.max(1));
+        head.wake_at_ms = Some(next_wake);
+        head.updated_at_ms = now;
+        self.store.put_head_cas(&head, Some(&etag)).await?;
+        if let Some(w) = prev_wake {
+            let _ = self.store.delete_wake_entry(w, run_id).await;
+        }
+        self.store.put_wake_entry(next_wake, run_id).await?;
+        Ok(())
+    }
+
+    /// Garbage-collect unreferenced blobs using the default safety grace period (`DEFAULT_BLOB_GC_MIN_AGE_MS`).
+    /// Aborts immediately without deleting anything if any event fails to decode.
     pub async fn gc_blobs(&self) -> Result<GcReport> {
+        self.gc_blobs_with_grace(DEFAULT_BLOB_GC_MIN_AGE_MS).await
+    }
+
+    /// Garbage-collect unreferenced blobs across all surviving runs and fork overrides.
+    ///
+    /// Safety guarantees:
+    /// 1. Snapshots candidate blobs (`list_blobs_with_timestamps`) **before** scanning runs, so
+    ///    blobs uploaded concurrently after the scan starts are never candidates for deletion.
+    /// 2. Propagates any event decode error immediately (`ERR_CORRUPT_TAPE`) and aborts with zero deletions.
+    /// 3. When `min_age_ms > 0`, skips any blob whose age is `< min_age_ms` or whose creation
+    ///    timestamp is unknown (`None`), protecting in-flight `put_blob` -> `append_event` writes.
+    pub async fn gc_blobs_with_grace(&self, min_age_ms: i64) -> Result<GcReport> {
+        let gc_start_ms = self.clock.now_ms();
+        let all_blobs = self.store.list_blobs_with_timestamps().await?;
+
         let mut referenced: HashSet<String> = HashSet::new();
         for rid in self.store.list_runs().await? {
             if let Some((head, _)) = self.store.get_head(&rid).await? {
@@ -431,26 +476,34 @@ impl<S: TapeStore + 'static> Runner<S> {
                 }
             }
             for raw in self.store.load_events(&rid, None).await? {
-                if let Ok(ev) = forkstep_core::decode_event(&raw) {
-                    if let Some(EventPayload::BlobRef { hash, .. }) = ev.payload {
-                        referenced.insert(hash);
-                    }
+                let ev = forkstep_core::decode_event(&raw)?;
+                if let Some(EventPayload::BlobRef { hash, .. }) = ev.payload {
+                    referenced.insert(hash);
                 }
             }
         }
 
-        let all_blobs = self.store.list_blobs().await?;
         let mut report = GcReport {
             scanned_blobs: all_blobs.len(),
             ..Default::default()
         };
-        for hash in all_blobs {
+        for (hash, created_at_ms) in all_blobs {
             if referenced.contains(&hash) {
                 report.retained_blobs += 1;
-            } else {
-                self.store.delete_blob(&hash).await?;
-                report.deleted_blobs.push(hash);
+                continue;
             }
+            if min_age_ms > 0 {
+                let is_too_recent = match created_at_ms {
+                    Some(ts) => gc_start_ms.saturating_sub(ts) < min_age_ms,
+                    None => true,
+                };
+                if is_too_recent {
+                    report.skipped_recent_blobs += 1;
+                    continue;
+                }
+            }
+            self.store.delete_blob(&hash).await?;
+            report.deleted_blobs.push(hash);
         }
         Ok(report)
     }
@@ -574,8 +627,12 @@ impl<S: TapeStore + 'static> WorkflowContext<S> {
                 Ok(value) => {
                     let raw_cbor = to_canonical_cbor(&value)?;
                     let mut sess = self.session.lock().await;
-                    sess.complete_step(&step_key, seq, raw_cbor, started_at_ms, attempt, None)
+                    let effective_cbor = sess
+                        .complete_step(&step_key, seq, raw_cbor, started_at_ms, attempt, None)
                         .await?;
+                    if sess.has_redaction() {
+                        return from_cbor::<T>(&effective_cbor);
+                    }
                     return Ok(value);
                 }
                 Err(err) => {
@@ -710,9 +767,15 @@ impl<S: TapeStore + 'static> WorkflowContext<S> {
                         let val = fut.await?;
                         let raw_cbor = to_canonical_cbor(&val)?;
                         let mut sess = sess_arc.lock().await;
-                        sess.complete_step(&step_key, seq, raw_cbor, started_at_ms, 1, None)
+                        let effective_cbor = sess
+                            .complete_step(&step_key, seq, raw_cbor, started_at_ms, 1, None)
                             .await?;
-                        Ok((bname, val))
+                        if sess.has_redaction() {
+                            let redacted: T = from_cbor(&effective_cbor)?;
+                            Ok((bname, redacted))
+                        } else {
+                            Ok((bname, val))
+                        }
                     }
                 }
             });
