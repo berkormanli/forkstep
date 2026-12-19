@@ -1,0 +1,18 @@
+[package]
+name = "forkstep-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "forkstep"
+path = "src/main.rs"
+
+[dependencies]
+forkstep-core.workspace = true
+forkstep-engine = { workspace = true, features = ["sqlite", "s3"] }
+forkstep-store = { workspace = true, features = ["sqlite", "s3"] }
+serde_json.workspace = true
+tokio.workspace = true

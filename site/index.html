@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark";
+    } catch {}
+  </script>
+  <title>forkstep — Zero-broker durable execution &amp; time-travel replay</title>
+  <meta name="description" content="Zero-broker durable execution and time-travel replay engine powered by a single Rust core, immutable FSK1 execution tapes, and SQLite or S3/R2." />
+  <meta property="og:title" content="forkstep — Zero-broker durable execution &amp; time-travel replay" />
+  <meta property="og:description" content="Replay crashes in milliseconds with $0 duplicate LLM/API calls and fork any run from step N in O(1) time." />
+  <meta property="og:image" content="/og-dark.png" />
+  <link rel="icon" href="/favicon.ico" sizes="32x32" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/site.webmanifest" />
+  <meta name="theme-color" content="#0B2226" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#F7FAFA" media="(prefers-color-scheme: light)" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Sora:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="site-logo" href="index.html" aria-label="forkstep home">
+        <img class="brand-light" src="assets/lockup-color.svg" alt="forkstep" width="136" height="28" />
+        <img class="brand-dark" src="assets/lockup-color-dark.svg" alt="forkstep" width="136" height="28" />
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <button
+          class="menu-button"
+          type="button"
+          popovertarget="site-menu"
+          popovertargetaction="toggle"
+          aria-controls="site-menu"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M2 4h12M2 8h12M2 12h12" />
+          </svg>
+          <span>Menu</span>
+        </button>
+
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><a href="index.html" aria-current="page">Overview</a></li>
+          <li><a href="docs.html">Docs</a></li>
+          <li><a href="https://github.com/berkormanli/forkstep" rel="noopener">GitHub ↗</a></li>
+        </ul>
+
+        <button class="theme-toggle" type="button">
+          <span class="when-light">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <span class="sr-only">Switch to dark theme</span>
+          </span>
+          <span class="when-dark">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+            </svg>
+            <span class="sr-only">Switch to light theme</span>
+          </span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="kicker">Durable Execution · Wire Format FSK1</div>
+          <h1>Replay crashes in milliseconds. Fork any run from step&nbsp;N.</h1>
+          <p class="hero-lead">
+            Forkstep is a zero-broker durable execution and time-travel replay engine built on a single Rust core. Every non-deterministic side effect is appended to an immutable, content-addressed tape stored in local SQLite or S3/R2—no Temporal cluster, no RabbitMQ, no external orchestrator.
+          </p>
+          <div class="btn-row">
+            <a class="btn btn-primary" href="docs.html">Read the Docs</a>
+            <a class="btn btn-secondary" href="https://github.com/berkormanli/forkstep" rel="noopener">View on GitHub ↗</a>
+          </div>
+          <div class="runtime-line">Rust · Node / Bun / Deno · Cloudflare Workers · Python · Go</div>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>agent.ts</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+          <pre><code><span class="tok-k">import</span> { createRunner } <span class="tok-k">from</span> <span class="tok-s">"forkstep"</span>;
+
+<span class="tok-k">const</span> runner = <span class="tok-k">await</span> createRunner({
+  store: <span class="tok-s">"./local-runs.db"</span>, <span class="tok-c">// or s3:// or R2Bucket</span>
+});
+
+<span class="tok-k">await</span> runner.run(<span class="tok-s">"agent-42"</span>, <span class="tok-k">async</span> (ctx) =&gt; {
+  <span class="tok-k">const</span> docs = <span class="tok-k">await</span> ctx.step(<span class="tok-s">"fetch"</span>, () =&gt;
+    searchWeb(<span class="tok-s">"R2 VFS"</span>)
+  );
+  <span class="tok-k">return</span> ctx.step(<span class="tok-s">"summarize"</span>, () =&gt;
+    llm.complete(docs)
+  );
+});
+
+<span class="tok-c">// O(1) zero-copy branch from "summarize"</span>
+<span class="tok-k">await</span> runner.fork(<span class="tok-s">"agent-42"</span>, {
+  fromStep: <span class="tok-s">"summarize"</span>,
+  newRunId: <span class="tok-s">"agent-42-v2"</span>,
+});</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Key Specs Strip -->
+    <div class="container">
+      <div class="specs-strip" aria-label="Core technical specifications">
+        <div class="spec-cell">
+          <div class="spec-val">0 brokers</div>
+          <div class="spec-label">Embedded SQLite or S3/R2 only</div>
+        </div>
+        <div class="spec-cell">
+          <div class="spec-val">FSK1 + CRC-32C</div>
+          <div class="spec-label">Canonical CBOR &amp; BLAKE3 blobs</div>
+        </div>
+        <div class="spec-cell">
+          <div class="spec-val">O(1) fork</div>
+          <div class="spec-label">Zero-copy parent DAG pointer</div>
+        </div>
+        <div class="spec-cell">
+          <div class="spec-val">16 KiB</div>
+          <div class="spec-label">Default inline-to-blob threshold</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Interactive Architecture / Data-Flow Visualizer -->
+    <section class="section" id="flow">
+      <div class="container">
+        <div class="section-head">
+          <div class="kicker">Execution Model</div>
+          <h2>Inspect how Forkstep executes, recovers, forks, and suspends.</h2>
+          <p>Select a runtime mode to trace the exact state-machine steps, storage records, and wire-format invariants.</p>
+        </div>
+
+        <div class="tabs-frame">
+          <div class="tablist" focusgroup="tablist nomemory" aria-label="Execution modes">
+            <button type="button" role="tab" id="mode-replay-tab" aria-selected="true" focusgroupstart>Deterministic Replay</button>
+            <button type="button" role="tab" id="mode-crash-tab" aria-selected="false">Crash Recovery</button>
+            <button type="button" role="tab" id="mode-fork-tab" aria-selected="false">Time-Travel Fork</button>
+            <button type="button" role="tab" id="mode-suspend-tab" aria-selected="false">Serverless Suspend</button>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="mode-replay-tab" tabindex="0">
+            <div class="tabpanel-inner">
+              <div class="flow-track">
+                <div class="flow-step">
+                  <div class="flow-num">01 · DAG</div>
+                  <h4>Resolve Ancestry</h4>
+                  <p>Walk <code>parent</code> pointers from root to run tip and load ordered <code>.evt</code> records up to each <code>fork_seq</code>.</p>
+                </div>
+                <div class="flow-step">
+                  <div class="flow-num">02 · LEASE</div>
+                  <h4>Acquire CAS Lease</h4>
+                  <p>Claim <code>runs/&lt;id&gt;/head.json</code> via <code>If-Match</code> ETag (or SQLite <code>etag_version</code>) with a 30s TTL.</p>
+                </div>
+                <div class="flow-step is-highlight">
+                  <div class="flow-num">03 · CHECK</div>
+                  <h4>Verify Step Key</h4>
+                  <p>Match <code>&lt;name&gt;#&lt;occurrence&gt;</code> against tape cursor. Strict mode raises <code>ERR_NONDETERMINISM</code> on mismatch.</p>
+                </div>
+                <div class="flow-step">
+                  <div class="flow-num">04 · COMMIT</div>
+                  <h4>Replay or Persist</h4>
+                  <p>Return recorded bytes immediately (&lt;1 ms, 0 API calls) or execute <code>fn()</code>, offload &gt;16 KiB to <code>blobs/</code>, and append <code>.evt</code>.</p>
+                </div>
+              </div>
+              <div class="flow-note">
+                <span><strong>Wire format:</strong> <code>FSK1</code> + flags (zstd) + raw_len + CRC-32C + canonical CBOR</span>
+                <span><strong>Keying:</strong> <code>step_key = &quot;&lt;name&gt;#&lt;occurrence_index&gt;&quot;</code></span>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="mode-crash-tab" hidden="until-found">
+            <div class="tabpanel-inner">
+              <div class="flow-track">
+                <div class="flow-step">
+                  <div class="flow-num">01 · RUN</div>
+                  <h4>Steps 1–13 Persisted</h4>
+                  <p>Each completed side effect appends an immutable sequence frame <code>00000001.evt</code>…<code>0000000d.evt</code>.</p>
+                </div>
+                <div class="flow-step">
+                  <div class="flow-num">02 · FAULT</div>
+                  <h4>Process Dies on Step 14</h4>
+                  <p>Worker crashes before committing step 14. Existing lease expires after <code>leaseTtlMs</code> (default 30,000 ms).</p>
+                </div>
+                <div class="flow-step is-highlight">
+                  <div class="flow-num">03 · RECOVER</div>
+                  <h4>Take Over &amp; Replay</h4>
+                  <p>Any new worker takes over the expired lease and replays steps 1–13 from the tape with $0 duplicate LLM/API billing.</p>
+                </div>
+                <div class="flow-step">
+                  <div class="flow-num">04 · FINISH</div>
+                  <h4>Resume Live at Step 14</h4>
+                  <p>Cursor exits replay history, executes step 14 onward with exponential backoff retries, and records <code>run_completed</code>.</p>
+                </div>
+              </div>
+              <div class="flow-note">
+                <span><strong>Fencing error:</strong> Concurrent live writers fail fast with <code>ERR_LEASE_HELD</code></span>
+                <span><strong>Retry default:</strong> <code>maxAttempts: 3, initialMs: 500, backoff: 2.0</code></span>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="mode-fork-tab" hidden="until-found">
+            <div class="tabpanel-inner">
+              <div class="flow-track">
+                <div class="flow-step">
+                  <div class="flow-num">01 · SELECT</div>
+                  <h4>Pick Branch Point</h4>
+                  <p>Call <code>runner.fork(sourceRunId, { fromStep, newRunId, overrides? })</code> by step name or sequence number.</p>
+                </div>
+                <div class="flow-step is-highlight">
+                  <div class="flow-num">02 · POINTER</div>
+                  <h4>Write head.json Only</h4>
+                  <p>Stores <code>parent: { run_id, fork_seq: stepSeq - 1 }</code> in O(1) time with zero copied event files or blobs.</p>
+                </div>
+                <div class="flow-step">
+                  <div class="flow-num">03 · OVERRIDE</div>
+                  <h4>Inject What-If Data</h4>
+                  <p>Optional <code>overrides[&quot;fetch-docs#0&quot;]</code> replaces a single step output without touching production history.</p>
+                </div>
+                <div class="flow-step">
+                  <div class="flow-num">04 · DIVERGE</div>
+                  <h4>Fan Out Parallel Evals</h4>
+                  <p>Branch one trace into 10 model/prompt experiments sharing the exact same upstream tool responses.</p>
+                </div>
+              </div>
+              <div class="flow-note">
+                <span><strong>Inspect DAG:</strong> <code>forkstep inspect &lt;run_id&gt; --store ./runs.db [--json]</code></span>
+                <span><strong>Data copied:</strong> 0 bytes</span>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="mode-suspend-tab" hidden="until-found">
+            <div class="tabpanel-inner">
+              <div class="flow-track">
+                <div class="flow-step">
+                  <div class="flow-num">01 · WAIT</div>
+                  <h4>Schedule Timer or Signal</h4>
+                  <p><code>ctx.sleep(name, ms)</code> writes <code>sleep_scheduled</code>; <code>ctx.waitForSignal(name)</code> writes <code>signal_waiting</code>.</p>
+                </div>
+                <div class="flow-step is-highlight">
+                  <div class="flow-num">02 · SUSPEND</div>
+                  <h4>Release Isolate</h4>
+                  <p>Engine marks run <code>suspended</code>, clears the lease, and throws catchable <code>ERR_RUN_SUSPENDED</code>—zero idle billing.</p>
+                </div>
+                <div class="flow-step">
+                  <div class="flow-num">03 · EVENT</div>
+                  <h4>Deliver Signal / Cron</h4>
+                  <p>Webhook calls <code>runner.signal(runId, name, payload)</code> or a Cron/Queue trigger wakes the Worker after <code>wake_at_ms</code>.</p>
+                </div>
+                <div class="flow-step">
+                  <div class="flow-num">04 · RESUME</div>
+                  <h4>Continue Seamlessly</h4>
+                  <p><code>runner.resume(runId, fn)</code> replays the prefix in milliseconds, consumes the signal payload, and finishes the run.</p>
+                </div>
+              </div>
+              <div class="flow-note">
+                <span><strong>WASM build:</strong> <code>@forkstep/wasm</code> uses pure-Rust <code>ruzstd</code> + RFC 8878 raw-block zstd</span>
+                <span><strong>Storage:</strong> Native <code>R2Bucket</code> binding</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2x2 Capability Grid -->
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="kicker">Capabilities</div>
+          <h2>Everything needed for durable agents. Nothing extra to operate.</h2>
+        </div>
+
+        <div class="cap-grid">
+          <article class="cap-item">
+            <div class="cap-index">01</div>
+            <h3>Deterministic CBOR Replay</h3>
+            <p>All step values, clocks (<code>ctx.now()</code>), and UUIDv7s (<code>ctx.uuid()</code>) are canonically CBOR-encoded with sorted map keys so hashes and replays remain byte-identical across Rust, TS, Python, and Go.</p>
+          </article>
+          <article class="cap-item">
+            <div class="cap-index">02</div>
+            <h3>Content-Addressed Blob Offload</h3>
+            <p>Payloads larger than <code>inlineThresholdBytes</code> (16 KiB default) automatically compress with zstd and store once under <code>blobs/&lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob</code>, keeping execution tapes fast and small.</p>
+          </article>
+          <article class="cap-item">
+            <div class="cap-index">03</div>
+            <h3>Single-Executor CAS Fencing</h3>
+            <p>Exclusive leases use <code>If-Match</code> ETags on S3/R2 and transactional <code>etag_version</code> checks in SQLite so two workers can never corrupt the same run simultaneously.</p>
+          </article>
+          <article class="cap-item">
+            <div class="cap-index">04</div>
+            <h3>Built-in Trace &amp; DAG Inspector</h3>
+            <p><code>runner.inspect(runId)</code> and the <code>forkstep inspect</code> CLI return full ancestry trees, step durations, payload sizes, and custom metrics like LLM token counts.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Multi-Language Quickstart Code Tabs -->
+    <section class="section" id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <div class="kicker">Cross-Language SDKs</div>
+          <h2>One Rust core, idiomatic bindings everywhere.</h2>
+          <p>Switch runtimes to see the exact unified API targeting local SQLite, S3/R2, or Cloudflare Workers R2.</p>
+        </div>
+
+        <div class="tabs-frame">
+          <div class="tablist" focusgroup="tablist nomemory" aria-label="SDK quickstart languages">
+            <button type="button" role="tab" id="sdk-ts-tab" aria-selected="true" focusgroupstart>TypeScript</button>
+            <button type="button" role="tab" id="sdk-rust-tab" aria-selected="false">Rust</button>
+            <button type="button" role="tab" id="sdk-py-tab" aria-selected="false">Python</button>
+            <button type="button" role="tab" id="sdk-go-tab" aria-selected="false">Go</button>
+            <button type="button" role="tab" id="sdk-cf-tab" aria-selected="false">Cloudflare Workers</button>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="sdk-ts-tab" tabindex="0">
+            <div class="tabpanel-inner">
+              <div class="code-block">
+                <div class="code-head">
+                  <span>packages/forkstep — Node / Bun / Deno (@forkstep/native)</span>
+                  <button class="copy-btn" type="button" data-copy>Copy</button>
+                </div>
+                <pre><code><span class="tok-k">import</span> { createRunner } <span class="tok-k">from</span> <span class="tok-s">"forkstep"</span>;
+
+<span class="tok-k">const</span> runner = <span class="tok-k">await</span> createRunner({
+  store: <span class="tok-s">"s3://my-bucket/agent-runs"</span>, <span class="tok-c">// or "./runs.db"</span>
+});
+
+<span class="tok-k">const</span> summary = <span class="tok-k">await</span> runner.run(<span class="tok-s">"research-agent-42"</span>, <span class="tok-k">async</span> (ctx) =&gt; {
+  <span class="tok-k">const</span> docs = <span class="tok-k">await</span> ctx.step(<span class="tok-s">"fetch-docs"</span>, () =&gt; searchWeb(<span class="tok-s">"SQLite R2 VFS"</span>));
+  <span class="tok-k">await</span> ctx.recordMetric(<span class="tok-s">"tokens_in"</span>, <span class="tok-n">1420</span>);
+  <span class="tok-k">return</span> ctx.step(<span class="tok-s">"summarize"</span>, () =&gt; llm.complete({ model: <span class="tok-s">"gemini-pro"</span>, prompt: docs }));
+});
+
+<span class="tok-k">await</span> runner.fork(<span class="tok-s">"research-agent-42"</span>, {
+  fromStep: <span class="tok-s">"summarize"</span>,
+  newRunId: <span class="tok-s">"research-agent-42-v2"</span>,
+  overrides: { <span class="tok-s">"fetch-docs#0"</span>: <span class="tok-s">"mocked-docs-for-eval"</span> },
+});</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="sdk-rust-tab" hidden="until-found">
+            <div class="tabpanel-inner">
+              <div class="code-block">
+                <div class="code-head">
+                  <span>crates/forkstep-engine — Native &amp; wasm32</span>
+                  <button class="copy-btn" type="button" data-copy>Copy</button>
+                </div>
+                <pre><code><span class="tok-k">use</span> forkstep_engine::{ForkOptions, Runner, RunnerConfig};
+<span class="tok-k">use</span> forkstep_store::SqliteStore;
+
+<span class="tok-k">let</span> store = SqliteStore::open(<span class="tok-s">"./runs.db"</span>)?;
+<span class="tok-k">let</span> runner = Runner::new(store, RunnerConfig::default());
+
+<span class="tok-k">let</span> out: String = runner.run(<span class="tok-s">"job-1"</span>, |ctx| <span class="tok-k">async move</span> {
+    <span class="tok-k">let</span> data: String = ctx.step(<span class="tok-s">"fetch"</span>, || fetch_api()).<span class="tok-k">await</span>?;
+    ctx.record_metric(<span class="tok-s">"tokens_in"</span>, <span class="tok-n">420.0</span>).<span class="tok-k">await</span>;
+    ctx.step(<span class="tok-s">"transform"</span>, || process(data)).<span class="tok-k">await</span>
+}).<span class="tok-k">await</span>?;
+
+runner.fork(<span class="tok-s">"job-1"</span>, ForkOptions::from_name(<span class="tok-s">"transform"</span>, <span class="tok-s">"job-1-v2"</span>)).<span class="tok-k">await</span>?;</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="sdk-py-tab" hidden="until-found">
+            <div class="tabpanel-inner">
+              <div class="code-block">
+                <div class="code-head">
+                  <span>bindings/python — asyncio + sync</span>
+                  <button class="copy-btn" type="button" data-copy>Copy</button>
+                </div>
+                <pre><code><span class="tok-k">from</span> forkstep <span class="tok-k">import</span> create_runner
+
+runner = create_runner(store=<span class="tok-s">"./agent-runs.db"</span>)
+
+<span class="tok-k">async def</span> agent(ctx):
+    plan = <span class="tok-k">await</span> ctx.step(<span class="tok-s">"plan"</span>, <span class="tok-k">lambda</span>: call_llm(<span class="tok-s">"Make a plan"</span>))
+    ctx.record_metric(<span class="tok-s">"tokens_in"</span>, <span class="tok-n">333</span>)
+    code = <span class="tok-k">await</span> ctx.step(<span class="tok-s">"code"</span>, <span class="tok-k">lambda</span>: call_llm(<span class="tok-s">f"Implement: {plan}"</span>))
+    <span class="tok-k">return</span> code
+
+result = <span class="tok-k">await</span> runner.run(<span class="tok-s">"agent-101"</span>, agent)
+runner.fork(<span class="tok-s">"agent-101"</span>, from_step=<span class="tok-s">"plan"</span>, new_run_id=<span class="tok-s">"agent-101-v2"</span>)</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="sdk-go-tab" hidden="until-found">
+            <div class="tabpanel-inner">
+              <div class="code-block">
+                <div class="code-head">
+                  <span>bindings/go — CGO (libforkstep_ffi)</span>
+                  <button class="copy-btn" type="button" data-copy>Copy</button>
+                </div>
+                <pre><code>runner, err := forkstep.CreateRunner(forkstep.RunnerConfig{Store: <span class="tok-s">"./runs.db"</span>})
+<span class="tok-k">defer</span> runner.Close()
+
+err = runner.Run(<span class="tok-s">"go-1"</span>, <span class="tok-k">func</span>(ctx *forkstep.Context) <span class="tok-k">error</span> {
+    docs, err := forkstep.Step(ctx, <span class="tok-s">"fetch"</span>, <span class="tok-k">func</span>() (<span class="tok-k">string</span>, <span class="tok-k">error</span>) {
+        <span class="tok-k">return</span> <span class="tok-s">"go-docs"</span>, <span class="tok-k">nil</span>
+    })
+    <span class="tok-k">if</span> err != <span class="tok-k">nil</span> { <span class="tok-k">return</span> err }
+    _, err = forkstep.Step(ctx, <span class="tok-s">"summarize"</span>, <span class="tok-k">func</span>() (<span class="tok-k">string</span>, <span class="tok-k">error</span>) {
+        <span class="tok-k">return</span> <span class="tok-s">"summary:"</span> + docs, <span class="tok-k">nil</span>
+    })
+    <span class="tok-k">return</span> err
+})</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="sdk-cf-tab" hidden="until-found">
+            <div class="tabpanel-inner">
+              <div class="code-block">
+                <div class="code-head">
+                  <span>examples/cloudflare-worker-durable — @forkstep/wasm + R2Bucket</span>
+                  <button class="copy-btn" type="button" data-copy>Copy</button>
+                </div>
+                <pre><code><span class="tok-k">import</span> { ForkstepError, createRunner } <span class="tok-k">from</span> <span class="tok-s">"forkstep"</span>;
+
+<span class="tok-k">export default</span> {
+  <span class="tok-k">async</span> fetch(req: Request, env: { TAPE_BUCKET: R2BucketLike }) {
+    <span class="tok-k">const</span> runner = <span class="tok-k">await</span> createRunner({ store: env.TAPE_BUCKET, prefix: <span class="tok-s">"tapes"</span> });
+    <span class="tok-k">try</span> {
+      <span class="tok-k">const</span> res = <span class="tok-k">await</span> runner.resume(<span class="tok-s">"worker-run-1"</span>, <span class="tok-k">async</span> (ctx) =&gt; {
+        <span class="tok-k">const</span> draft = <span class="tok-k">await</span> ctx.step(<span class="tok-s">"draft"</span>, () =&gt; ({ text: <span class="tok-s">"Report"</span> }));
+        <span class="tok-k">const</span> ok = <span class="tok-k">await</span> ctx.waitForSignal(<span class="tok-s">"approval"</span>);
+        <span class="tok-k">return</span> { draft, ok };
+      });
+      <span class="tok-k">return</span> Response.json(res);
+    } <span class="tok-k">catch</span> (err) {
+      <span class="tok-k">if</span> (err <span class="tok-k">instanceof</span> ForkstepError &amp;&amp; err.code === <span class="tok-s">"ERR_RUN_SUSPENDED"</span>) {
+        <span class="tok-k">return</span> Response.json({ status: <span class="tok-s">"suspended"</span> }, { status: <span class="tok-n">202</span> });
+      }
+      <span class="tok-k">throw</span> err;
+    }
+  },
+};</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Wire Format Blueprint -->
+    <section class="section" id="wire-format">
+      <div class="container">
+        <div class="section-head">
+          <div class="kicker">Wire Format v1</div>
+          <h2>Self-verifying binary envelopes over plain object storage.</h2>
+          <p>Every step event is framed inside a compact 13-byte header and checksummed before decoding—corrupt tapes fail loudly with <code>ERR_CORRUPT_TAPE</code>.</p>
+        </div>
+
+        <div class="blueprint-grid">
+          <div>
+            <div class="packet-strip" aria-label="FSK1 binary event envelope">
+              <div class="pkt-seg"><strong>&quot;FSK1&quot;</strong><span>Magic · 4B</span></div>
+              <div class="pkt-seg"><strong>Flags</strong><span>1B (bit0=zstd)</span></div>
+              <div class="pkt-seg"><strong>RawLen</strong><span>4B LE</span></div>
+              <div class="pkt-seg"><strong>CRC-32C</strong><span>4B LE</span></div>
+              <div class="pkt-seg"><strong>CBOR Payload</strong><span>Canonical, zstd</span></div>
+            </div>
+            <p style="color:var(--muted);font-size:0.94rem;line-height:1.6;">
+              Large payloads above 16 KiB offload to content-addressed <code>blobs/&lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob</code> so tape replay stays lightweight even for multi-megabyte LLM prompts, PDFs, or scraped HTML.
+            </p>
+          </div>
+
+          <div class="code-block">
+            <div class="code-head"><span>S3 / R2 Bucket Key Layout</span></div>
+            <pre><code>&lt;prefix&gt;/
+├── format.json
+├── blobs/
+│   └── &lt;h[0..2]&gt;/&lt;blake3_64&gt;.blob
+└── runs/
+    └── &lt;run_id&gt;/
+        ├── head.json         <span class="tok-c"># CAS lease + fork pointer</span>
+        └── tape/
+            └── 00000001.evt  <span class="tok-c"># immutable FSK1 frame</span></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tradeoffs Comparison Table -->
+    <section class="section" id="comparison">
+      <div class="container">
+        <div class="section-head">
+          <div class="kicker">Tradeoffs</div>
+          <h2>Right-sized durability without operating a cluster.</h2>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="compare-caption" class="table-wrapper">
+          <table style="--label-2:'Forkstep';--label-3:'Broker Orchestrators';--label-4:'Plain Retry Loops';">
+            <caption id="compare-caption">Execution architecture comparison</caption>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>Forkstep</th>
+                <th>Broker Orchestrators</th>
+                <th>Plain Retry Loops</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th>Infrastructure</th>
+                <td>Local SQLite file or S3/R2 bucket</td>
+                <td>Clustered server, DB, workers, queues</td>
+                <td>None</td>
+              </tr>
+              <tr>
+                <th>Duplicate LLM/API Calls</th>
+                <td>$0 on replay after crash</td>
+                <td>$0 on replay after crash</td>
+                <td>Re-bills every prior step</td>
+              </tr>
+              <tr>
+                <th>Time-Travel Forking</th>
+                <td>O(1) zero-copy DAG + overrides</td>
+                <td>Limited / copy-heavy</td>
+                <td>Not supported</td>
+              </tr>
+              <tr>
+                <th>Serverless Sleep / Signal</th>
+                <td>Native isolate release (<code>ERR_RUN_SUSPENDED</code>)</td>
+                <td>Supported via external pollers</td>
+                <td>Holds compute open / times out</td>
+              </tr>
+              <tr>
+                <th>Cross-Language Parity</th>
+                <td>Shared Rust core (RS, TS, WASM, Py, Go)</td>
+                <td>Separate SDK engines per language</td>
+                <td>Ad hoc</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom CTA Split -->
+    <section class="section" style="border-block-end:0;">
+      <div class="container cta-split">
+        <div>
+          <div class="kicker">Get Started</div>
+          <h2>Build and run the full test suite locally.</h2>
+          <p>Run the Rust workspace tests, compile the native NAPI-RS and WASM R2 packages with <code>pnpm</code>, and inspect your first forked execution tape.</p>
+          <div class="btn-row">
+            <a class="btn btn-primary" href="docs.html">Open Documentation</a>
+            <a class="btn btn-secondary" href="docs.html#configuration">Configuration Reference</a>
+          </div>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>local verification</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+          <pre><code>cargo test --workspace \
+  --exclude forkstep-wasm --exclude forkstep-native
+pnpm install
+pnpm --filter @forkstep/native build
+pnpm --filter @forkstep/wasm build
+pnpm --filter forkstep test
+cargo run -p forkstep-cli -- inspect &lt;run_id&gt; --store ./runs.db</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>forkstep · MIT License · FSK1 tape specification v1</span>
+      <div class="footer-links">
+        <a href="index.html">Overview</a>
+        <a href="docs.html">Docs</a>
+        <a href="https://github.com/berkormanli/forkstep" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>forkstep — Brand Presentation Board</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 2rem; max-width: 1120px; margin: auto; background: #F7FAFA; color: #0F2B30; }
+  @media (prefers-color-scheme: dark) { body { background: #0A1B1E; color: #ECFEFF; } .card { background: #0F262A; border-color: #1D4046; } }
+  h1 { font-size: 1.75rem; margin-bottom: .35rem; }
+  .lead { opacity: .75; margin-bottom: 1.5rem; font-size: .95rem; }
+  .card { background: #fff; border: 1px solid #D2E0E2; border-radius: 8px; padding: 1.25rem; margin-bottom: 1rem; }
+  h2 { font-family: ui-monospace, Menlo, monospace; font-size: .75rem; text-transform: uppercase; letter-spacing: .08em; opacity: .7; margin-bottom: .9rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem; align-items: center; }
+  .cell { padding: 1rem; border-radius: 6px; text-align: center; border: 1px solid rgba(128,150,154,.25); }
+  .cell.dark { background: #0A1B1E; }
+  .cell.teal { background: #0D9488; }
+  .cell img { max-height: 72px; max-width: 100%; height: auto; }
+  .og { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
+  .og img { width: 100%; border-radius: 6px; border: 1px solid rgba(128,150,154,.25); }
+  @media (max-width: 700px) { .og { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+  <h1>forkstep Brand Kit — Chrono Teal</h1>
+  <p class="lead">Stepped F-Fork symbol + outlined Sora-Bold wordmark · Zero live &lt;text&gt; · Flat vectors only</p>
+  <div class="card">
+    <h2>Symbols</h2>
+    <div class="grid">
+      <div class="cell"><img src="../symbol/svg/forkstep-symbol-color.svg" alt="color"></div>
+      <div class="cell dark"><img src="../symbol/svg/forkstep-symbol-color-dark.svg" alt="color dark"></div>
+      <div class="cell"><img src="../symbol/svg/forkstep-symbol-color-tile.svg" alt="tile"></div>
+      <div class="cell"><img src="../symbol/svg/forkstep-symbol-mono-teal.svg" alt="mono teal"></div>
+      <div class="cell"><img src="../symbol/svg/forkstep-symbol-black.svg" alt="black"></div>
+      <div class="cell teal"><img src="../symbol/svg/forkstep-symbol-white.svg" alt="white"></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Horizontal Lockups</h2>
+    <div class="grid">
+      <div class="cell"><img src="../lockup/svg/forkstep-lockup-color.svg" alt="lockup color"></div>
+      <div class="cell dark"><img src="../lockup/svg/forkstep-lockup-color-dark.svg" alt="lockup dark"></div>
+      <div class="cell"><img src="../lockup/svg/forkstep-lockup-color-tile.svg" alt="lockup tile"></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Open Graph / Social Previews (1280×640)</h2>
+    <div class="og">
+      <img src="../social/og-dark.png" alt="OG dark">
+      <img src="../social/og-light.png" alt="OG light">
+    </div>
+  </div>
+</body>
+</html>

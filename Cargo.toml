@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/forkstep",
+  "crates/forkstep-core",
+  "crates/forkstep-store",
+  "crates/forkstep-engine",
+  "crates/forkstep-ffi",
+  "crates/forkstep-cli",
+  "packages/native",
+  "packages/wasm",
+]
+exclude = [
+  "bindings/python",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/berkormanli/forkstep"
+rust-version = "1.82"
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1.5"
+ciborium = "0.2"
+crc32c = "0.6"
+futures = "0.3"
+object_store = { version = "0.11", features = ["aws"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ruzstd = "0.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+url = "2.5"
+uuid = { version = "1.11", features = ["v7", "v4"] }
+zstd = "0.13"
+forkstep-core = { path = "crates/forkstep-core" }
+forkstep-store = { path = "crates/forkstep-store" }
+forkstep-engine = { path = "crates/forkstep-engine" }

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">forkstep app-icon-dark</title>
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="#0B2226"/>
+  <g transform="translate(46.08 46.08) scale(0.64)">
+    <path fill="#2DD4BF" d="M 73 102 H 158 A 56 56 0 0 1 158 214 H 142 V 228 L 110 196 L 142 164 V 178 H 158 A 20 20 0 0 0 158 138 H 73 Z"/>
+    <path fill="#ECFEFF" d="M 38 28 H 218 V 64 H 74 V 228 H 38 Z"/>
+  </g>
+</svg>

@@ -1,0 +1,8 @@
+{
+  "name": "@forkstep/example-cloudflare-worker-durable",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "forkstep": "workspace:*"
+  }
+}

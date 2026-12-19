@@ -1,0 +1,28 @@
+[package]
+name = "forkstep-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+sqlite = ["forkstep-store/sqlite"]
+s3 = ["forkstep-store/s3"]
+
+[dependencies]
+async-trait.workspace = true
+forkstep-core.workspace = true
+forkstep-store.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["time"] }
+uuid = { workspace = true, features = ["v7", "v4"] }
+
+[dev-dependencies]
+tokio.workspace = true
+forkstep-store = { workspace = true, features = ["sqlite"] }

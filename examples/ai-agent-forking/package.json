@@ -1,0 +1,11 @@
+{
+  "name": "@forkstep/example-ai-agent-forking",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "forkstep": "workspace:*"
+  },
+  "scripts": {
+    "start": "node --experimental-strip-types index.ts"
+  }
+}

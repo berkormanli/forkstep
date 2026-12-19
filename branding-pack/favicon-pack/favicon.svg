@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">forkstep favicon</title>
+  <style>
+    .spine { fill: #0F2B30; }
+    .loop { fill: #0D9488; }
+    @media (prefers-color-scheme: dark) {
+      .spine { fill: #ECFEFF; }
+      .loop { fill: #2DD4BF; }
+    }
+  </style>
+  <path class="loop" d="M 73 102 H 158 A 56 56 0 0 1 158 214 H 142 V 228 L 110 196 L 142 164 V 178 H 158 A 20 20 0 0 0 158 138 H 73 Z"/>
+  <path class="spine" d="M 38 28 H 218 V 64 H 74 V 228 H 38 Z"/>
+</svg>

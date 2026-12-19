@@ -1,0 +1,17 @@
+[package]
+name = "forkstep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-broker durable execution & time-travel replay engine"
+
+[dependencies]
+async-trait.workspace = true
+forkstep-core.workspace = true
+forkstep-engine = { workspace = true, features = ["sqlite", "s3"] }
+forkstep-store = { workspace = true, features = ["sqlite", "s3"] }
+
+[dev-dependencies]
+tokio.workspace = true

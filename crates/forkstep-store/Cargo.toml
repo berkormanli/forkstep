@@ -1,0 +1,26 @@
+[package]
+name = "forkstep-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+s3 = ["dep:object_store", "dep:url", "dep:futures"]
+
+[dependencies]
+async-trait.workspace = true
+forkstep-core.workspace = true
+futures = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+serde_json.workspace = true
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+object_store.workspace = true
+futures.workspace = true

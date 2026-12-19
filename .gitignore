@@ -1,0 +1,31 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node / pnpm
+node_modules
+dist
+pkg
+pkg-node
+*.node
+.pnpm-store
+
+# Python
+__pycache__
+*.py[cod]
+.pytest_cache
+*.so
+*.dylib
+*.dll
+.venv
+
+# Local databases & tapes
+*.db
+*.db-wal
+*.db-shm
+*.ftape
+
+# OS / Editor
+.DS_Store
+.vscode
+.idea

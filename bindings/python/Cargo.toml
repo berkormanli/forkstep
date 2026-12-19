@@ -1,0 +1,19 @@
+[package]
+name = "forkstep-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_forkstep"
+crate-type = ["cdylib"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+forkstep-core = { path = "../../crates/forkstep-core" }
+forkstep-engine = { path = "../../crates/forkstep-engine", features = ["sqlite", "s3"] }
+forkstep-store = { path = "../../crates/forkstep-store", features = ["sqlite", "s3"] }
+pyo3 = { version = "0.23", features = ["extension-module"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.42", features = ["rt-multi-thread", "sync"] }

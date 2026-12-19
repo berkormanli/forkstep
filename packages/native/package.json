@@ -1,0 +1,10 @@
+{
+  "name": "@forkstep/native",
+  "version": "0.1.0",
+  "type": "commonjs",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "scripts": {
+    "build": "cargo build --release -p forkstep-native && node -e \"const fs=require('fs'),p=process.platform==='darwin'?'libforkstep_native.dylib':process.platform==='win32'?'forkstep_native.dll':'libforkstep_native.so';fs.copyFileSync('../../target/release/'+p,'./index.node');\""
+  }
+}

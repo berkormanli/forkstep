@@ -1,0 +1,13 @@
+{
+  "name": "forkstep-workspace",
+  "private": true,
+  "packageManager": "pnpm@10.29.2",
+  "scripts": {
+    "build:native": "pnpm --filter @forkstep/native build",
+    "build:wasm": "pnpm --filter @forkstep/wasm build",
+    "build": "pnpm build:native && pnpm build:wasm && pnpm --filter forkstep build",
+    "test": "pnpm --filter forkstep test",
+    "test:all": "cargo test --workspace --exclude forkstep-wasm --exclude forkstep-native && cargo clippy --workspace --exclude forkstep-wasm --exclude forkstep-native --all-targets -- -D warnings && pnpm --filter forkstep test && PYTHONPATH=bindings/python/python pytest -v bindings/python/tests && (cd bindings/go && DYLD_LIBRARY_PATH=../../target/release go test -count=1 -v ./...)",
+    "typecheck": "pnpm --filter forkstep typecheck"
+  }
+}
