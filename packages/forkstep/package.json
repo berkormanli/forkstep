@@ -1,9 +1,19 @@
 {
   "name": "forkstep",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "description": "Zero-broker durable execution & time-travel replay engine",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/berkormanli/forkstep.git",
+    "directory": "packages/forkstep"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -18,9 +28,13 @@
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "pnpm build && node --test dist/forkstep.test.js"
+    "test": "pnpm build && node --test dist/forkstep.test.js",
+    "test:bun": "pnpm build && bun test dist/forkstep.test.js"
   }
 }

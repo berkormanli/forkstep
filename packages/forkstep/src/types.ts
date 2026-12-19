@@ -19,6 +19,7 @@ export interface R2BucketLike {
     value: ArrayBuffer | Uint8Array | string,
     options?: { onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } }
   ): Promise<{ etag?: string } | null>;
+  delete?(key: string): Promise<void>;
   list(options?: { prefix?: string }): Promise<{ objects: Array<{ key: string }> }>;
 }
 
@@ -30,6 +31,15 @@ export interface RunnerConfig {
   defaultRetry?: RetryPolicy;
   replayMode?: ReplayMode;
   workerId?: string;
+  encryptionKeyHex?: string;
+  encryptionKeyId?: string;
+  redactFields?: string[];
+}
+
+export interface GcReport {
+  scanned_blobs: number;
+  retained_blobs: number;
+  deleted_blobs: string[];
 }
 
 export interface ForkOptions {
@@ -85,6 +95,8 @@ export type ForkstepErrorCode =
   | "ERR_LEASE_HELD"
   | "ERR_STEP_EXHAUSTED"
   | "ERR_RUN_SUSPENDED"
+  | "ERR_SIGNAL_TIMEOUT"
+  | "ERR_RUN_CANCELLED"
   | "ERR_CORRUPT_TAPE"
   | "ERR_NOT_FOUND"
   | "ERR_STORAGE"
@@ -155,6 +167,9 @@ export function serializeConfig(config: RunnerConfig): string {
   if (config.leaseTtlMs !== undefined) out.lease_ttl_ms = config.leaseTtlMs;
   if (config.replayMode !== undefined) out.replay_mode = config.replayMode;
   if (config.workerId !== undefined) out.worker_id = config.workerId;
+  if (config.encryptionKeyHex !== undefined) out.encryption_key_hex = config.encryptionKeyHex;
+  if (config.encryptionKeyId !== undefined) out.encryption_key_id = config.encryptionKeyId;
+  if (config.redactFields !== undefined) out.redact_fields = config.redactFields;
   if (config.defaultRetry !== undefined) {
     out.default_retry = {
       max_attempts: config.defaultRetry.maxAttempts,

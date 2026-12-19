@@ -16,9 +16,12 @@
 
 pub use forkstep_core::*;
 pub use forkstep_engine::{
-    AncestryLink, Clock, ForkHandle, ForkOptions, MockClock, ReplayMode, RetryPolicy, RunTrace,
-    Runner, StepOptions, StepSelector, SystemClock, TraceStep, WorkflowContext,
+    AncestryLink, Clock, ForkHandle, ForkOptions, GcReport, MockClock, PruneReport, ReplayMode,
+    RetentionPolicy, RetryPolicy, RunTrace, Runner, StepOptions, StepSelector, SystemClock,
+    TraceStep, WakePoller, WorkflowContext,
 };
+#[cfg(feature = "postgres")]
+pub use forkstep_store::PostgresStore;
 pub use forkstep_store::{MemoryStore, S3Store, SqliteStore, TapeStore};
 
 /// Storage backend configuration for `create_runner`.
@@ -27,6 +30,8 @@ pub enum StoreConfig {
     Memory,
     Sqlite(String),
     S3(String),
+    #[cfg(feature = "postgres")]
+    Postgres(String),
 }
 
 /// Ergonomic builder configuration matching `docs/api-reference.md`.
@@ -58,6 +63,24 @@ impl RunnerConfig {
         }
     }
 
+    #[cfg(feature = "postgres")]
+    pub fn postgres(uri: impl Into<String>) -> Self {
+        Self {
+            store: StoreConfig::Postgres(uri.into()),
+            engine: forkstep_engine::RunnerConfig::default(),
+        }
+    }
+
+    pub fn with_encryption(mut self, keyring: KeyRing) -> Self {
+        self.engine.encryption = Some(keyring);
+        self
+    }
+
+    pub fn with_redaction(mut self, policy: RedactionPolicy) -> Self {
+        self.engine.redaction = Some(policy);
+        self
+    }
+
     pub fn with_inline_threshold(mut self, bytes: usize) -> Self {
         self.engine.inline_threshold_bytes = bytes;
         self
@@ -85,6 +108,8 @@ pub enum AnyStore {
     Memory(MemoryStore),
     Sqlite(SqliteStore),
     S3(S3Store),
+    #[cfg(feature = "postgres")]
+    Postgres(PostgresStore),
 }
 
 #[async_trait::async_trait]
@@ -94,6 +119,8 @@ impl TapeStore for AnyStore {
             AnyStore::Memory(s) => s.get_head(run_id).await,
             AnyStore::Sqlite(s) => s.get_head(run_id).await,
             AnyStore::S3(s) => s.get_head(run_id).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.get_head(run_id).await,
         }
     }
 
@@ -102,6 +129,8 @@ impl TapeStore for AnyStore {
             AnyStore::Memory(s) => s.put_head_cas(head, expected_etag).await,
             AnyStore::Sqlite(s) => s.put_head_cas(head, expected_etag).await,
             AnyStore::S3(s) => s.put_head_cas(head, expected_etag).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.put_head_cas(head, expected_etag).await,
         }
     }
 
@@ -110,6 +139,8 @@ impl TapeStore for AnyStore {
             AnyStore::Memory(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
             AnyStore::Sqlite(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
             AnyStore::S3(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.append_event(run_id, seq, raw_evt_bytes).await,
         }
     }
 
@@ -118,6 +149,8 @@ impl TapeStore for AnyStore {
             AnyStore::Memory(s) => s.load_events(run_id, max_seq).await,
             AnyStore::Sqlite(s) => s.load_events(run_id, max_seq).await,
             AnyStore::S3(s) => s.load_events(run_id, max_seq).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.load_events(run_id, max_seq).await,
         }
     }
 
@@ -126,6 +159,8 @@ impl TapeStore for AnyStore {
             AnyStore::Memory(s) => s.put_blob(hash, raw_len, data_zstd).await,
             AnyStore::Sqlite(s) => s.put_blob(hash, raw_len, data_zstd).await,
             AnyStore::S3(s) => s.put_blob(hash, raw_len, data_zstd).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.put_blob(hash, raw_len, data_zstd).await,
         }
     }
 
@@ -134,6 +169,8 @@ impl TapeStore for AnyStore {
             AnyStore::Memory(s) => s.get_blob(hash).await,
             AnyStore::Sqlite(s) => s.get_blob(hash).await,
             AnyStore::S3(s) => s.get_blob(hash).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.get_blob(hash).await,
         }
     }
 
@@ -142,6 +179,68 @@ impl TapeStore for AnyStore {
             AnyStore::Memory(s) => s.list_runs().await,
             AnyStore::Sqlite(s) => s.list_runs().await,
             AnyStore::S3(s) => s.list_runs().await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.list_runs().await,
+        }
+    }
+
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            AnyStore::Memory(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            AnyStore::Sqlite(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            AnyStore::S3(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            AnyStore::Memory(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            AnyStore::Sqlite(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            AnyStore::S3(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        match self {
+            AnyStore::Memory(s) => s.list_due_runs(now_ms, limit).await,
+            AnyStore::Sqlite(s) => s.list_due_runs(now_ms, limit).await,
+            AnyStore::S3(s) => s.list_due_runs(now_ms, limit).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.list_due_runs(now_ms, limit).await,
+        }
+    }
+
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        match self {
+            AnyStore::Memory(s) => s.delete_run(run_id).await,
+            AnyStore::Sqlite(s) => s.delete_run(run_id).await,
+            AnyStore::S3(s) => s.delete_run(run_id).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.delete_run(run_id).await,
+        }
+    }
+
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        match self {
+            AnyStore::Memory(s) => s.list_blobs().await,
+            AnyStore::Sqlite(s) => s.list_blobs().await,
+            AnyStore::S3(s) => s.list_blobs().await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.list_blobs().await,
+        }
+    }
+
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        match self {
+            AnyStore::Memory(s) => s.delete_blob(hash).await,
+            AnyStore::Sqlite(s) => s.delete_blob(hash).await,
+            AnyStore::S3(s) => s.delete_blob(hash).await,
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.delete_blob(hash).await,
         }
     }
 }
@@ -158,6 +257,8 @@ pub async fn create_runner(config: RunnerConfig) -> Result<Runner<AnyStore>> {
             }
         }
         StoreConfig::S3(uri) => AnyStore::S3(S3Store::from_uri(&uri)?),
+        #[cfg(feature = "postgres")]
+        StoreConfig::Postgres(uri) => AnyStore::Postgres(PostgresStore::connect(&uri).await?),
     };
     Ok(Runner::new(store, config.engine))
 }

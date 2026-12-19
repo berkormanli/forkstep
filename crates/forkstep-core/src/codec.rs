@@ -134,6 +134,11 @@ pub fn decode_event(bytes: &[u8]) -> Result<StepEvent> {
         )));
     }
     let flags = bytes[4];
+    if (flags & !FLAG_ZSTD) != 0 {
+        return Err(ForkstepError::CorruptTape(format!(
+            "unknown event flag bits: 0x{flags:02x}"
+        )));
+    }
     let raw_len = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
     let expected_crc = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
     let body = &bytes[EVT_HEADER_LEN..];

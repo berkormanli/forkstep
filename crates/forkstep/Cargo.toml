@@ -7,6 +7,10 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Zero-broker durable execution & time-travel replay engine"
 
+[features]
+default = []
+postgres = ["forkstep-store/postgres", "forkstep-engine/postgres"]
+
 [dependencies]
 async-trait.workspace = true
 forkstep-core.workspace = true

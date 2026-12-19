@@ -1,6 +1,7 @@
 pub mod cbor;
 pub mod codec;
 pub mod error;
+pub mod privacy;
 pub mod types;
 
 pub use cbor::{canonical_hash_hex, canonicalize_cbor_bytes, from_cbor, to_canonical_cbor};
@@ -9,6 +10,10 @@ pub use codec::{
     encode_event, encode_zstd_raw_frame, event_key, head_key, EVT_HEADER_LEN, EVT_MAGIC, FLAG_ZSTD,
 };
 pub use error::{ForkstepError, Result};
+pub use privacy::{
+    decrypt_payload, encrypt_payload, redact_payload_bytes, KeyRing, RedactionPolicy, ENC_MAGIC,
+    ENC_NONCE_LEN,
+};
 pub use types::{
     EventKind, EventMetrics, EventPayload, ForkParent, FormatMetadata, RunHead, RunLease,
     RunStatus, StepErrorRecord, StepEvent, DEFAULT_INLINE_THRESHOLD_BYTES, SPEC_VERSION,
@@ -211,6 +216,8 @@ mod tests {
             (EventKind::ClockRead, "clock_read"),
             (EventKind::RunCompleted, "run_completed"),
             (EventKind::RunFailed, "run_failed"),
+            (EventKind::RunCancelled, "run_cancelled"),
+            (EventKind::VersionMarker, "version_marker"),
         ];
         for (kind, expected_str) in kinds {
             assert_eq!(kind.as_str(), expected_str);

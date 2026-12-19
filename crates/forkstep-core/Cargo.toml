@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 blake3.workspace = true
+chacha20poly1305.workspace = true
 ciborium.workspace = true
 crc32c.workspace = true
 serde.workspace = true
@@ -19,3 +20,6 @@ zstd.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ruzstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

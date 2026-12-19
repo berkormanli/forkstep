@@ -116,6 +116,26 @@ impl WasmR2Store {
         Ok(Some(etag))
     }
 
+    async fn call_delete(&self, key: &str) -> Result<()> {
+        let del_fn = Reflect::get(&self.bucket, &JsValue::from_str("delete"))
+            .map_err(|e| ForkstepError::Storage(format!("r2.delete missing: {e:?}")))?;
+        if del_fn.is_undefined() || del_fn.is_null() {
+            return Ok(());
+        }
+        let del_fn: js_sys::Function = del_fn
+            .dyn_into()
+            .map_err(|_| ForkstepError::Storage("r2.delete is not a function".into()))?;
+        let promise: Promise = del_fn
+            .call1(&self.bucket, &JsValue::from_str(key))
+            .map_err(|e| ForkstepError::Storage(format!("r2.delete call error: {e:?}")))?
+            .dyn_into()
+            .map_err(|_| ForkstepError::Storage("r2.delete did not return Promise".into()))?;
+        let _ = JsFuture::from(promise)
+            .await
+            .map_err(|e| ForkstepError::Storage(format!("r2.delete await error: {e:?}")))?;
+        Ok(())
+    }
+
     async fn call_list(&self, prefix: &str) -> Result<Vec<String>> {
         let list_fn: js_sys::Function = Reflect::get(&self.bucket, &JsValue::from_str("list"))
             .map_err(|e| ForkstepError::Storage(format!("r2.list missing: {e:?}")))?
@@ -229,6 +249,81 @@ impl TapeStore for WasmR2Store {
         }
         Ok(runs.into_iter().collect())
     }
+
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        let ts = wake_at_ms.max(0) as u64;
+        let k = self.key(&format!("wakes/{ts:016x}/{run_id}"));
+        let _ = self.call_put(&k, &[], None, false).await?;
+        Ok(())
+    }
+
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        let ts = wake_at_ms.max(0) as u64;
+        let k = self.key(&format!("wakes/{ts:016x}/{run_id}"));
+        self.call_delete(&k).await
+    }
+
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        let prefix = self.key("wakes/");
+        let keys = self.call_list(&prefix).await?;
+        let mut entries: Vec<(i64, String)> = Vec::new();
+        for k in keys {
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                if let Some((hex_ts, rid)) = rest.split_once('/') {
+                    if let Ok(ts) = u64::from_str_radix(hex_ts, 16) {
+                        if (ts as i64) <= now_ms {
+                            entries.push((ts as i64, rid.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for (_, rid) in entries {
+            if out.len() >= limit {
+                break;
+            }
+            if seen.insert(rid.clone()) {
+                out.push(rid);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        let rprefix = self.key(&format!("runs/{run_id}/"));
+        for k in self.call_list(&rprefix).await? {
+            let _ = self.call_delete(&k).await;
+        }
+        let wprefix = self.key("wakes/");
+        for k in self.call_list(&wprefix).await? {
+            if k.ends_with(&format!("/{run_id}")) {
+                let _ = self.call_delete(&k).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        let prefix = self.key("blobs/");
+        let mut out = Vec::new();
+        for k in self.call_list(&prefix).await? {
+            if let Some(fname) = k.rsplit('/').next() {
+                if let Some(h) = fname.strip_suffix(".blob") {
+                    out.push(h.to_string());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        let k = self.key(&blob_key(hash));
+        self.call_delete(&k).await
+    }
 }
 
 enum WasmBackend {
@@ -283,6 +378,42 @@ impl TapeStore for WasmBackend {
             WasmBackend::R2(s) => s.list_runs().await,
         }
     }
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            WasmBackend::Memory(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            WasmBackend::R2(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            WasmBackend::Memory(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            WasmBackend::R2(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        match self {
+            WasmBackend::Memory(s) => s.list_due_runs(now_ms, limit).await,
+            WasmBackend::R2(s) => s.list_due_runs(now_ms, limit).await,
+        }
+    }
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        match self {
+            WasmBackend::Memory(s) => s.delete_run(run_id).await,
+            WasmBackend::R2(s) => s.delete_run(run_id).await,
+        }
+    }
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        match self {
+            WasmBackend::Memory(s) => s.list_blobs().await,
+            WasmBackend::R2(s) => s.list_blobs().await,
+        }
+    }
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        match self {
+            WasmBackend::Memory(s) => s.delete_blob(hash).await,
+            WasmBackend::R2(s) => s.delete_blob(hash).await,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -293,6 +424,9 @@ struct PartialConfig {
     replay_mode: Option<ReplayMode>,
     compress_events: Option<bool>,
     worker_id: Option<String>,
+    encryption_key_hex: Option<String>,
+    encryption_key_id: Option<String>,
+    redact_fields: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +451,15 @@ fn parse_config(config_json: Option<String>) -> RunnerConfig {
             if let Some(v) = p.replay_mode { cfg.replay_mode = v; }
             if let Some(v) = p.compress_events { cfg.compress_events = v; }
             if let Some(v) = p.worker_id { cfg.worker_id = v; }
+            if let Some(hex) = p.encryption_key_hex {
+                let kid = p.encryption_key_id.unwrap_or_else(|| "default".into());
+                if let Ok(kr) = forkstep_core::KeyRing::from_hex(kid, &hex) {
+                    cfg.encryption = Some(kr);
+                }
+            }
+            if let Some(fields) = p.redact_fields {
+                cfg.redaction = Some(forkstep_core::RedactionPolicy::from_fields(fields));
+            }
         }
     }
     cfg
@@ -414,6 +557,46 @@ impl WasmRunner {
     pub async fn inspect(&self, run_id: String) -> std::result::Result<String, JsValue> {
         let trace = self.runner.inspect(&run_id).await.map_err(js_err)?;
         serde_json::to_string(&trace)
+            .map_err(|e| JsValue::from_str(&format!("ERR_STORAGE::{e}")))
+    }
+
+    #[wasm_bindgen(js_name = "listRuns")]
+    pub async fn list_runs(&self) -> std::result::Result<String, JsValue> {
+        let runs = self.runner.list_runs().await.map_err(js_err)?;
+        serde_json::to_string(&runs)
+            .map_err(|e| JsValue::from_str(&format!("ERR_STORAGE::{e}")))
+    }
+
+    #[wasm_bindgen(js_name = "listDueRuns")]
+    pub async fn list_due_runs(&self, limit: Option<u32>) -> std::result::Result<String, JsValue> {
+        let runs = self
+            .runner
+            .list_due_runs(limit.unwrap_or(100) as usize)
+            .await
+            .map_err(js_err)?;
+        serde_json::to_string(&runs)
+            .map_err(|e| JsValue::from_str(&format!("ERR_STORAGE::{e}")))
+    }
+
+    pub async fn cancel(&self, run_id: String, reason: Option<String>) -> std::result::Result<(), JsValue> {
+        self.runner
+            .cancel(&run_id, reason.as_deref())
+            .await
+            .map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = "deleteRun")]
+    pub async fn delete_run(&self, run_id: String, force: Option<bool>) -> std::result::Result<(), JsValue> {
+        self.runner
+            .delete(&run_id, force.unwrap_or(false))
+            .await
+            .map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = "gcBlobs")]
+    pub async fn gc_blobs(&self) -> std::result::Result<String, JsValue> {
+        let report = self.runner.gc_blobs().await.map_err(js_err)?;
+        serde_json::to_string(&report)
             .map_err(|e| JsValue::from_str(&format!("ERR_STORAGE::{e}")))
     }
 }
@@ -537,5 +720,58 @@ impl WasmSession {
     #[wasm_bindgen(js_name = "finishErr")]
     pub async fn finish_err(&mut self, error_code: String, message: String) -> std::result::Result<(), JsValue> {
         self.session.finish_err(&error_code, &message).await.map_err(js_err)
+    }
+
+    pub async fn version(
+        &mut self,
+        change_id: String,
+        min_supported: u32,
+        max_supported: u32,
+    ) -> std::result::Result<u32, JsValue> {
+        self.session
+            .version(&change_id, min_supported, max_supported)
+            .await
+            .map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = "beginParallelGroup")]
+    pub fn begin_parallel_group(&mut self, group_name: String) -> String {
+        self.session.begin_parallel_group(&group_name)
+    }
+
+    #[wasm_bindgen(js_name = "beginParallelBranch")]
+    pub async fn begin_parallel_branch(
+        &mut self,
+        group_key: String,
+        branch_name: String,
+    ) -> std::result::Result<String, JsValue> {
+        match self
+            .session
+            .begin_parallel_branch(&group_key, &branch_name)
+            .await
+            .map_err(js_err)?
+        {
+            StepDecision::Replay {
+                step_key,
+                payload_cbor,
+            } => Ok(serde_json::json!({
+                "action": "replay",
+                "step_key": step_key,
+                "payload_b64": B64.encode(payload_cbor),
+            })
+            .to_string()),
+            StepDecision::Execute { step_key, seq } => Ok(serde_json::json!({
+                "action": "execute",
+                "step_key": step_key,
+                "seq": seq,
+                "started_at_ms": self.session.clock().now_ms(),
+            })
+            .to_string()),
+        }
+    }
+
+    #[wasm_bindgen(js_name = "finishParallelGroup")]
+    pub fn finish_parallel_group(&mut self, group_key: String) {
+        self.session.finish_parallel_group(&group_key);
     }
 }

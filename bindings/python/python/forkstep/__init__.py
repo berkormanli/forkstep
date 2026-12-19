@@ -135,6 +135,63 @@ class WorkflowContext:
     def record_metric(self, key: str, value: float) -> None:
         take_json(_lib().fs_session_record_metric(self._ptr, key.encode("utf-8"), float(value)))
 
+    def version(self, change_id: str, min_supported: int, max_supported: int) -> int:
+        res = take_json(
+            _lib().fs_session_version(
+                self._ptr,
+                change_id.encode("utf-8"),
+                int(min_supported),
+                int(max_supported),
+            )
+        )
+        return int(res["value"])
+
+    async def parallel(
+        self,
+        group_name: str,
+        tasks: dict[str, Callable[[], T | Awaitable[T]]],
+    ) -> dict[str, T]:
+        gres = take_json(
+            _lib().fs_session_begin_parallel_group(self._ptr, group_name.encode("utf-8"))
+        )
+        group_key = str(gres["group_key"])
+
+        async def run_branch(branch_name: str, fn: Callable[[], T | Awaitable[T]]) -> tuple[str, T]:
+            bres = take_json(
+                _lib().fs_session_begin_parallel_branch(
+                    self._ptr,
+                    group_key.encode("utf-8"),
+                    branch_name.encode("utf-8"),
+                )
+            )
+            if bres["action"] == "replay":
+                return branch_name, decode_payload(bres["payload_b64"])
+            step_key = str(bres["step_key"])
+            seq = int(bres["seq"])
+            started_at_ms = int(bres.get("started_at_ms", int(time.time() * 1000)))
+            out = fn()
+            if inspect.isawaitable(out):
+                out = await out
+            take_json(
+                _lib().fs_session_complete_step(
+                    self._ptr,
+                    step_key.encode("utf-8"),
+                    seq,
+                    encode_payload(out).encode("ascii"),
+                    started_at_ms,
+                    1,
+                )
+            )
+            return branch_name, out
+
+        pairs = await asyncio.gather(
+            *(run_branch(name, fn) for name, fn in tasks.items())
+        )
+        take_json(
+            _lib().fs_session_finish_parallel_group(self._ptr, group_key.encode("utf-8"))
+        )
+        return dict(pairs)
+
 
 class Runner:
     def __init__(self, store: str, **config: Any) -> None:
@@ -247,6 +304,23 @@ class Runner:
         res = take_json(_lib().fs_runner_list_runs(self._ptr))
         return res["runs"]
 
+    def list_due_runs(self, limit: int = 100) -> list[str]:
+        res = take_json(_lib().fs_runner_list_due_runs(self._ptr, int(limit)))
+        return res["runs"]
+
+    def cancel(self, run_id: str, reason: str | None = None) -> None:
+        rsn = reason.encode("utf-8") if reason is not None else None
+        take_json(_lib().fs_runner_cancel(self._ptr, run_id.encode("utf-8"), rsn))
+
+    def delete(self, run_id: str, force: bool = False) -> None:
+        take_json(
+            _lib().fs_runner_delete(self._ptr, run_id.encode("utf-8"), 1 if force else 0)
+        )
+
+    def gc_blobs(self) -> dict[str, Any]:
+        res = take_json(_lib().fs_runner_gc_blobs(self._ptr))
+        return res["report"]
+
 
 def create_runner(
     *,
@@ -255,6 +329,9 @@ def create_runner(
     lease_ttl_ms: int | None = None,
     replay_mode: str | None = None,
     default_retry: dict[str, Any] | None = None,
+    encryption_key_hex: str | None = None,
+    encryption_key_id: str | None = None,
+    redact_fields: list[str] | None = None,
 ) -> Runner:
     cfg: dict[str, Any] = {}
     if inline_threshold_bytes is not None:
@@ -265,4 +342,10 @@ def create_runner(
         cfg["replay_mode"] = replay_mode
     if default_retry is not None:
         cfg["default_retry"] = default_retry
+    if encryption_key_hex is not None:
+        cfg["encryption_key_hex"] = encryption_key_hex
+    if encryption_key_id is not None:
+        cfg["encryption_key_id"] = encryption_key_id
+    if redact_fields is not None:
+        cfg["redact_fields"] = redact_fields
     return Runner(store, **cfg)

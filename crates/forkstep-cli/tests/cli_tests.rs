@@ -98,3 +98,90 @@ async fn cli_list_inspect_and_error_exit_codes() {
         let _ = std::fs::remove_file(format!("{db_str}{suffix}"));
     }
 }
+
+#[tokio::test]
+async fn cli_due_cancel_delete_and_gc() {
+    let db_path = std::env::temp_dir().join(format!(
+        "forkstep-cli-lifecycle-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let db_str = db_path.to_string_lossy().to_string();
+
+    {
+        let store = SqliteStore::open(&db_path).unwrap();
+        let runner = Runner::new(store, RunnerConfig::default());
+
+        // Create a run with a large blob payload
+        let big = "X".repeat(32_768);
+        runner
+            .run("blob-run", move |ctx| {
+                let b = big.clone();
+                async move {
+                    let _: String = ctx
+                        .step("big", || {
+                            let val = b.clone();
+                            async move { Ok(val) }
+                        })
+                        .await?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        // Create a suspended run waiting for a signal, then signal it so it's due
+        let _ = runner
+            .run("wait-run", |ctx| async move {
+                let _: String = ctx.wait_for_signal("go", None).await?;
+                Ok(())
+            })
+            .await;
+        runner.signal("wait-run", "go", &"now").await.unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_forkstep");
+
+    // 1. `due --json` includes wait-run
+    let due_out = Command::new(bin)
+        .args(["due", "--store", &db_str, "--limit", "50", "--json"])
+        .output()
+        .unwrap();
+    assert!(due_out.status.success());
+    let due: Value = serde_json::from_slice(&due_out.stdout).unwrap();
+    assert!(due.as_array().unwrap().iter().any(|v| v == "wait-run"));
+
+    // 2. `cancel wait-run --reason test`
+    let cancel_out = Command::new(bin)
+        .args(["cancel", "wait-run", "--store", &db_str, "--reason", "cli-test"])
+        .output()
+        .unwrap();
+    assert!(cancel_out.status.success());
+
+    let insp_out = Command::new(bin)
+        .args(["inspect", "wait-run", "--store", &db_str, "--json"])
+        .output()
+        .unwrap();
+    assert!(insp_out.status.success());
+    let trace: Value = serde_json::from_slice(&insp_out.stdout).unwrap();
+    assert_eq!(trace["status"], "cancelled");
+
+    // 3. `delete blob-run` and `gc --json`
+    let del_out = Command::new(bin)
+        .args(["delete", "blob-run", "--store", &db_str])
+        .output()
+        .unwrap();
+    assert!(del_out.status.success());
+
+    let gc_out = Command::new(bin)
+        .args(["gc", "--store", &db_str, "--json"])
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success());
+    let gc: Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert!(!gc["deleted_blobs"].as_array().unwrap().is_empty());
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{db_str}{suffix}"));
+    }
+}

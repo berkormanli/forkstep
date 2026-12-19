@@ -10,6 +10,7 @@ rust-version.workspace = true
 default = []
 sqlite = ["dep:rusqlite"]
 s3 = ["dep:object_store", "dep:url", "dep:futures"]
+postgres = ["dep:tokio-postgres", "dep:tokio"]
 
 [dependencies]
 async-trait.workspace = true
@@ -18,6 +19,8 @@ futures = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]

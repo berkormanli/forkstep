@@ -71,6 +71,48 @@ impl TapeStore for StoreBackend {
             StoreBackend::S3(s) => s.list_runs().await,
         }
     }
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Sqlite(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::S3(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Sqlite(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::S3(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        match self {
+            StoreBackend::Memory(s) => s.list_due_runs(now_ms, limit).await,
+            StoreBackend::Sqlite(s) => s.list_due_runs(now_ms, limit).await,
+            StoreBackend::S3(s) => s.list_due_runs(now_ms, limit).await,
+        }
+    }
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_run(run_id).await,
+            StoreBackend::Sqlite(s) => s.delete_run(run_id).await,
+            StoreBackend::S3(s) => s.delete_run(run_id).await,
+        }
+    }
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        match self {
+            StoreBackend::Memory(s) => s.list_blobs().await,
+            StoreBackend::Sqlite(s) => s.list_blobs().await,
+            StoreBackend::S3(s) => s.list_blobs().await,
+        }
+    }
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_blob(hash).await,
+            StoreBackend::Sqlite(s) => s.delete_blob(hash).await,
+            StoreBackend::S3(s) => s.delete_blob(hash).await,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -81,6 +123,9 @@ struct PartialConfig {
     replay_mode: Option<ReplayMode>,
     compress_events: Option<bool>,
     worker_id: Option<String>,
+    encryption_key_hex: Option<String>,
+    encryption_key_id: Option<String>,
+    redact_fields: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +285,53 @@ impl PySession {
             Err(e) => to_py_json_err(e),
         }
     }
+
+    fn version(&mut self, change_id: &str, min_supported: u32, max_supported: u32) -> String {
+        match self
+            .rt
+            .block_on(self.session.version(change_id, min_supported, max_supported))
+        {
+            Ok(v) => serde_json::json!({ "ok": true, "value": v }).to_string(),
+            Err(e) => to_py_json_err(e),
+        }
+    }
+
+    fn begin_parallel_group(&mut self, group_name: &str) -> String {
+        let gkey = self.session.begin_parallel_group(group_name);
+        serde_json::json!({ "ok": true, "group_key": gkey }).to_string()
+    }
+
+    fn begin_parallel_branch(&mut self, group_key: &str, branch_name: &str) -> String {
+        match self
+            .rt
+            .block_on(self.session.begin_parallel_branch(group_key, branch_name))
+        {
+            Ok(StepDecision::Replay {
+                step_key,
+                payload_cbor,
+            }) => serde_json::json!({
+                "ok": true,
+                "action": "replay",
+                "step_key": step_key,
+                "payload_b64": B64.encode(payload_cbor),
+            })
+            .to_string(),
+            Ok(StepDecision::Execute { step_key, seq }) => serde_json::json!({
+                "ok": true,
+                "action": "execute",
+                "step_key": step_key,
+                "seq": seq,
+                "started_at_ms": self.session.clock().now_ms(),
+            })
+            .to_string(),
+            Err(e) => to_py_json_err(e),
+        }
+    }
+
+    fn finish_parallel_group(&mut self, group_key: &str) -> String {
+        self.session.finish_parallel_group(group_key);
+        serde_json::json!({ "ok": true }).to_string()
+    }
 }
 
 #[pyclass(unsendable)]
@@ -263,6 +355,15 @@ impl PyRunner {
                     if let Some(v) = p.replay_mode { cfg.replay_mode = v; }
                     if let Some(v) = p.compress_events { cfg.compress_events = v; }
                     if let Some(v) = p.worker_id { cfg.worker_id = v; }
+                    if let Some(hex) = p.encryption_key_hex {
+                        let kid = p.encryption_key_id.unwrap_or_else(|| "default".into());
+                        if let Ok(kr) = forkstep_core::KeyRing::from_hex(kid, &hex) {
+                            cfg.encryption = Some(kr);
+                        }
+                    }
+                    if let Some(fields) = p.redact_fields {
+                        cfg.redaction = Some(forkstep_core::RedactionPolicy::from_fields(fields));
+                    }
                 }
             }
         }
@@ -361,6 +462,37 @@ impl PyRunner {
     fn list_runs(&self) -> String {
         match self.rt.block_on(self.runner.list_runs()) {
             Ok(runs) => serde_json::json!({ "ok": true, "runs": runs }).to_string(),
+            Err(e) => to_py_json_err(e),
+        }
+    }
+
+    #[pyo3(signature = (limit=100))]
+    fn list_due_runs(&self, limit: usize) -> String {
+        match self.rt.block_on(self.runner.list_due_runs(limit.max(1))) {
+            Ok(runs) => serde_json::json!({ "ok": true, "runs": runs }).to_string(),
+            Err(e) => to_py_json_err(e),
+        }
+    }
+
+    #[pyo3(signature = (run_id, reason=None))]
+    fn cancel(&self, run_id: &str, reason: Option<&str>) -> String {
+        match self.rt.block_on(self.runner.cancel(run_id, reason)) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => to_py_json_err(e),
+        }
+    }
+
+    #[pyo3(signature = (run_id, force=false))]
+    fn delete(&self, run_id: &str, force: bool) -> String {
+        match self.rt.block_on(self.runner.delete(run_id, force)) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => to_py_json_err(e),
+        }
+    }
+
+    fn gc_blobs(&self) -> String {
+        match self.rt.block_on(self.runner.gc_blobs()) {
+            Ok(report) => serde_json::json!({ "ok": true, "report": report }).to_string(),
             Err(e) => to_py_json_err(e),
         }
     }

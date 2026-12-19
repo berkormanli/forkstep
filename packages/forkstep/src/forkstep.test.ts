@@ -47,6 +47,9 @@ function createMockR2Bucket(): R2BucketLike {
       objects.set(key, { bytes, etag });
       return { etag };
     },
+    async delete(key: string) {
+      objects.delete(key);
+    },
     async list(options) {
       const prefix = options?.prefix ?? "";
       const out: Array<{ key: string }> = [];
@@ -319,4 +322,77 @@ test("8. createWasmMemoryRunner & WASM R2Bucket fork with overrides", async () =
     return ctx.step("y", () => x + 1);
   });
   assert.equal(out, 100);
+});
+
+test("9. listRuns, listDueRuns, cancel, delete, gcBlobs, parallel, version & privacy", async () => {
+  const keyHex = "cc".repeat(32);
+  const runner = await createRunner({
+    store: "memory://",
+    encryptionKeyHex: keyHex,
+    encryptionKeyId: "k1",
+    redactFields: ["api_key"],
+  });
+
+  // Version + parallel + privacy redaction/encryption
+  let aRuns = 0;
+  let bRuns = 0;
+  let failB = true;
+  const runPar = () =>
+    runner.run("par-ts", async (ctx) => {
+      const v = await ctx.version("v-change", 0, 1);
+      const res = await ctx.parallel<{ answer: string; api_key: string }>("fanout", {
+        a: () => {
+          aRuns += 1;
+          return { answer: `v${v}-a`, api_key: "secret-a" };
+        },
+        b: () => {
+          bRuns += 1;
+          if (failB) {
+            failB = false;
+            throw new Error("b-once");
+          }
+          return { answer: `v${v}-b`, api_key: "secret-b" };
+        },
+      });
+      return res;
+    });
+
+  await assert.rejects(() => runPar());
+  const parOut = await runPar();
+  assert.equal(parOut.a.answer, "v1-a");
+  assert.equal(parOut.b.answer, "v1-b");
+  assert.equal(aRuns, 1); // Branch 'a' replayed with zero re-execution!
+  assert.equal(bRuns, 2);
+
+  // Replay reads decrypted & redacted api_key
+  const replayed = await runPar();
+  assert.equal(replayed.a.api_key, "[REDACTED]");
+
+  // listRuns, cancel, delete, gcBlobs
+  const bigRun = "Z".repeat(24_000);
+  await runner.run("blob-to-delete", (ctx) => ctx.step("big", () => bigRun));
+  assert.deepEqual((await runner.listRuns()).sort(), ["blob-to-delete", "par-ts"]);
+
+  await assert.rejects(
+    () => runner.run("wait-cancel", (ctx) => ctx.waitForSignal("go", 60_000)),
+    (err: unknown) => err instanceof ForkstepError && err.code === "ERR_RUN_SUSPENDED"
+  );
+  await runner.cancel("wait-cancel", "user requested");
+  await assert.rejects(
+    () => runner.run("wait-cancel", (ctx) => ctx.waitForSignal("go", 60_000)),
+    (err: unknown) => err instanceof ForkstepError && err.code === "ERR_RUN_CANCELLED"
+  );
+
+  // Due runs includes signaled run immediately
+  await assert.rejects(
+    () => runner.run("due-sig", (ctx) => ctx.waitForSignal("go")),
+    (err: unknown) => err instanceof ForkstepError && err.code === "ERR_RUN_SUSPENDED"
+  );
+  await runner.signal("due-sig", "go", "wake!");
+  const due = await runner.listDueRuns(10);
+  assert.ok(due.includes("due-sig"));
+
+  await runner.delete("blob-to-delete");
+  const gc = await runner.gcBlobs();
+  assert.equal(gc.deleted_blobs.length, 1);
 });

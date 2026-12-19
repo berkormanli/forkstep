@@ -1,4 +1,6 @@
 pub mod memory;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 #[cfg(feature = "s3")]
 pub mod s3;
 #[cfg(feature = "sqlite")]
@@ -7,6 +9,8 @@ pub mod sqlite;
 use forkstep_core::{Result, RunHead};
 
 pub use memory::MemoryStore;
+#[cfg(feature = "postgres")]
+pub use postgres::PostgresStore;
 #[cfg(feature = "s3")]
 pub use s3::S3Store;
 #[cfg(feature = "sqlite")]
@@ -39,6 +43,24 @@ pub trait TapeStore: Send + Sync {
 
     /// List known run IDs in the store.
     async fn list_runs(&self) -> Result<Vec<String>>;
+
+    /// Register a suspended/signaled run in the wake index at `wake_at_ms`.
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()>;
+
+    /// Remove a wake index entry for `(wake_at_ms, run_id)`. Idempotent.
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()>;
+
+    /// List up to `limit` run IDs whose wake deadline is `<= now_ms`, ordered oldest-first.
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>>;
+
+    /// Permanently delete a run's head, events, and any wake entries.
+    async fn delete_run(&self, run_id: &str) -> Result<()>;
+
+    /// List all content-addressed blob hashes currently stored.
+    async fn list_blobs(&self) -> Result<Vec<String>>;
+
+    /// Permanently delete a content-addressed blob by BLAKE3 hash.
+    async fn delete_blob(&self, hash: &str) -> Result<()>;
 }
 
 #[cfg(test)]
@@ -126,6 +148,27 @@ mod tests {
         assert_eq!(store.get_blob(&hash).await.unwrap().unwrap(), comp);
 
         assert_eq!(store.list_runs().await.unwrap(), vec!["run-1".to_string()]);
+
+        // Wake index
+        store.put_wake_entry(2000, "run-1").await.unwrap();
+        store.put_wake_entry(5000, "run-future").await.unwrap();
+        assert_eq!(store.list_due_runs(1999, 10).await.unwrap(), Vec::<String>::new());
+        assert_eq!(store.list_due_runs(2500, 10).await.unwrap(), vec!["run-1".to_string()]);
+        store.delete_wake_entry(2000, "run-1").await.unwrap();
+        assert_eq!(store.list_due_runs(2500, 10).await.unwrap(), Vec::<String>::new());
+
+        // Blob listing & deletion
+        assert_eq!(store.list_blobs().await.unwrap(), vec![hash.clone()]);
+        store.delete_blob(&hash).await.unwrap();
+        assert!(store.get_blob(&hash).await.unwrap().is_none());
+        assert!(store.list_blobs().await.unwrap().is_empty());
+
+        // Run deletion cleans head, events, and wake entries
+        store.put_wake_entry(100, "run-1").await.unwrap();
+        store.delete_run("run-1").await.unwrap();
+        assert!(store.get_head("run-1").await.unwrap().is_none());
+        assert!(store.load_events("run-1", None).await.unwrap().is_empty());
+        assert!(store.list_due_runs(100, 10).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -193,7 +236,7 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables, vec!["_fs_blobs", "_fs_events", "_fs_runs"]);
+        assert_eq!(tables, vec!["_fs_blobs", "_fs_events", "_fs_runs", "_fs_wake_index"]);
 
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));

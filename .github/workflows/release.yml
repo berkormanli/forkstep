@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-native:
+    name: Build @forkstep/native (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            npm_pkg: "@forkstep/native-linux-x64-gnu"
+            pkg_dir: linux-x64-gnu
+            node_file: forkstep.linux-x64-gnu.node
+            artifact_suffix: linux-x64-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            npm_pkg: "@forkstep/native-linux-arm64-gnu"
+            pkg_dir: linux-arm64-gnu
+            node_file: forkstep.linux-arm64-gnu.node
+            artifact_suffix: linux-arm64-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+            npm_pkg: "@forkstep/native-darwin-arm64"
+            pkg_dir: darwin-arm64
+            node_file: forkstep.darwin-arm64.node
+            artifact_suffix: darwin-arm64
+          - os: macos-13
+            target: x86_64-apple-darwin
+            npm_pkg: "@forkstep/native-darwin-x64"
+            pkg_dir: darwin-x64
+            node_file: forkstep.darwin-x64.node
+            artifact_suffix: darwin-x64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            npm_pkg: "@forkstep/native-win32-x64-msvc"
+            pkg_dir: win32-x64-msvc
+            node_file: forkstep.win32-x64-msvc.node
+            artifact_suffix: win32-x64-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install
+      - name: Build native addon
+        working-directory: packages/native
+        run: pnpm exec napi build --platform --release --target ${{ matrix.target }}
+      - name: Build forkstep-cli and libforkstep_ffi
+        run: cargo build --release -p forkstep-cli -p forkstep-ffi --target ${{ matrix.target }}
+      - name: Stage native npm sub-package
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p "dist-native/${{ matrix.pkg_dir }}"
+          cp packages/native/*.node "dist-native/${{ matrix.pkg_dir }}/"
+          cp LICENSE "dist-native/${{ matrix.pkg_dir }}/LICENSE"
+          NODE_FILE=$(basename $(ls packages/native/*.node | head -n 1))
+          cat > "dist-native/${{ matrix.pkg_dir }}/package.json" <<EOF
+          {
+            "name": "${{ matrix.npm_pkg }}",
+            "version": "${VERSION}",
+            "main": "${NODE_FILE}",
+            "files": ["${NODE_FILE}", "LICENSE"],
+            "license": "MIT",
+            "repository": { "type": "git", "url": "https://github.com/berkormanli/forkstep.git" }
+          }
+          EOF
+      - name: Stage CLI & FFI release binaries
+        shell: bash
+        run: |
+          mkdir -p dist-bin
+          BIN_DIR="target/${{ matrix.target }}/release"
+          for f in forkstep forkstep.exe libforkstep_ffi.so libforkstep_ffi.dylib forkstep_ffi.dll; do
+            if [ -f "${BIN_DIR}/${f}" ]; then
+              cp "${BIN_DIR}/${f}" "dist-bin/${{ matrix.artifact_suffix }}-${f}"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.pkg_dir }}
+          path: dist-native/${{ matrix.pkg_dir }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.artifact_suffix }}
+          path: dist-bin
+
+  publish-and-release:
+    name: Publish JS packages & GitHub Release
+    needs: build-native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Install & build WASM + TS SDK
+        run: |
+          pnpm install
+          pnpm --filter @forkstep/wasm build
+          pnpm --filter forkstep build
+      - name: Publish npm packages (when NPM_TOKEN is configured)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN not set; skipping npm publish."
+            exit 0
+          fi
+          for dir in artifacts/native-*; do
+            pnpm publish "$dir" --access public --no-git-checks
+          done
+          pnpm --filter @forkstep/native publish --access public --no-git-checks
+          pnpm --filter @forkstep/wasm publish --access public --no-git-checks
+          pnpm --filter forkstep publish --access public --no-git-checks
+      - name: Create GitHub Release with CLI & FFI binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/bin-*/*

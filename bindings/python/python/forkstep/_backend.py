@@ -146,6 +146,39 @@ def _lib() -> ctypes.CDLL:
     lib.fs_runner_list_runs.argtypes = [ctypes.c_void_p]
     lib.fs_runner_list_runs.restype = ctypes.c_void_p
 
+    lib.fs_runner_list_due_runs.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    lib.fs_runner_list_due_runs.restype = ctypes.c_void_p
+
+    lib.fs_runner_cancel.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.fs_runner_cancel.restype = ctypes.c_void_p
+
+    lib.fs_runner_delete.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    lib.fs_runner_delete.restype = ctypes.c_void_p
+
+    lib.fs_runner_gc_blobs.argtypes = [ctypes.c_void_p]
+    lib.fs_runner_gc_blobs.restype = ctypes.c_void_p
+
+    lib.fs_session_version.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.fs_session_version.restype = ctypes.c_void_p
+
+    lib.fs_session_begin_parallel_group.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.fs_session_begin_parallel_group.restype = ctypes.c_void_p
+
+    lib.fs_session_begin_parallel_branch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+    ]
+    lib.fs_session_begin_parallel_branch.restype = ctypes.c_void_p
+
+    lib.fs_session_finish_parallel_group.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.fs_session_finish_parallel_group.restype = ctypes.c_void_p
+
     _LIB = lib
     return lib
 

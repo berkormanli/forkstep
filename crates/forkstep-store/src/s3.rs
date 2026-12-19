@@ -273,4 +273,118 @@ impl TapeStore for S3Store {
         }
         Ok(runs.into_iter().collect())
     }
+
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        let ts = wake_at_ms.max(0) as u64;
+        let path = self.key(&format!("wakes/{ts:016x}/{run_id}"));
+        self.store
+            .put(&path, PutPayload::from(Vec::new()))
+            .await
+            .map_err(|e| ForkstepError::Storage(format!("s3 put_wake_entry error: {e}")))?;
+        Ok(())
+    }
+
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        let ts = wake_at_ms.max(0) as u64;
+        let path = self.key(&format!("wakes/{ts:016x}/{run_id}"));
+        match self.store.delete(&path).await {
+            Ok(()) | Err(ObjError::NotFound { .. }) => Ok(()),
+            Err(e) => Err(ForkstepError::Storage(format!("s3 delete_wake_entry error: {e}"))),
+        }
+    }
+
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        let prefix = self.key("wakes");
+        let metas = self
+            .store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| ForkstepError::Storage(format!("s3 list_due_runs error: {e}")))?;
+
+        let mut entries: Vec<(i64, String)> = Vec::new();
+        for meta in metas {
+            let s = meta.location.as_ref();
+            let rel = if self.prefix.is_empty() {
+                s
+            } else {
+                s.strip_prefix(&format!("{}/", self.prefix)).unwrap_or(s)
+            };
+            if let Some(rest) = rel.strip_prefix("wakes/") {
+                if let Some((hex_ts, run_id)) = rest.split_once('/') {
+                    if let Ok(ts) = u64::from_str_radix(hex_ts, 16) {
+                        let ts_i = ts as i64;
+                        if ts_i <= now_ms {
+                            entries.push((ts_i, run_id.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for (_, rid) in entries {
+            if out.len() >= limit {
+                break;
+            }
+            if seen.insert(rid.clone()) {
+                out.push(rid);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        // Delete head + tape objects under runs/<run_id>/
+        let run_prefix = self.key(&format!("runs/{run_id}"));
+        let metas = self
+            .store
+            .list(Some(&run_prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| ForkstepError::Storage(format!("s3 delete_run list error: {e}")))?;
+        for meta in metas {
+            let _ = self.store.delete(&meta.location).await;
+        }
+        // Delete any wake entries referencing this run_id
+        let wake_prefix = self.key("wakes");
+        if let Ok(wmetas) = self.store.list(Some(&wake_prefix)).try_collect::<Vec<_>>().await {
+            for meta in wmetas {
+                if meta.location.filename() == Some(run_id) {
+                    let _ = self.store.delete(&meta.location).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        let prefix = self.key("blobs");
+        let metas = self
+            .store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| ForkstepError::Storage(format!("s3 list_blobs error: {e}")))?;
+        let mut out = Vec::new();
+        for meta in metas {
+            if let Some(fname) = meta.location.filename() {
+                if let Some(hash) = fname.strip_suffix(".blob") {
+                    out.push(hash.to_string());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        let path = self.key(&blob_key(hash));
+        match self.store.delete(&path).await {
+            Ok(()) | Err(ObjError::NotFound { .. }) => Ok(()),
+            Err(e) => Err(ForkstepError::Storage(format!("s3 delete_blob error: {e}"))),
+        }
+    }
 }

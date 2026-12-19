@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use forkstep_core::{
     encode_event, to_canonical_cbor, EventKind, EventMetrics, EventPayload, ForkParent,
-    ForkstepError, Result, RunHead, RunStatus, StepEvent,
+    ForkstepError, KeyRing, RedactionPolicy, Result, RunHead, RunStatus, StepEvent,
 };
 use forkstep_engine::{
-    ForkOptions, MockClock, ReplayMode, RetryPolicy, Runner, RunnerConfig, StepOptions,
+    ForkOptions, MockClock, ReplayMode, RetentionPolicy, RetryPolicy, Runner, RunnerConfig,
+    StepOptions, WakePoller,
 };
 use forkstep_store::{MemoryStore, SqliteStore, TapeStore};
 
@@ -65,6 +66,30 @@ impl<S: TapeStore> TapeStore for FaultInjectingStore<S> {
 
     async fn list_runs(&self) -> Result<Vec<String>> {
         self.inner.list_runs().await
+    }
+
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        self.inner.put_wake_entry(wake_at_ms, run_id).await
+    }
+
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        self.inner.delete_wake_entry(wake_at_ms, run_id).await
+    }
+
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        self.inner.list_due_runs(now_ms, limit).await
+    }
+
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        self.inner.delete_run(run_id).await
+    }
+
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        self.inner.list_blobs().await
+    }
+
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        self.inner.delete_blob(hash).await
     }
 }
 
@@ -954,4 +979,312 @@ async fn clock_and_uuid_nondeterminism_checks() {
         .await
         .unwrap_err();
     assert_eq!(err_uuid.code(), "ERR_NONDETERMINISM");
+}
+
+#[tokio::test]
+async fn wait_for_signal_timeout_triggers_error_and_in_time_succeeds() {
+    let store = MemoryStore::new();
+    let clock = Arc::new(MockClock::new(10_000));
+    let runner = Runner::new(store, RunnerConfig::default()).with_clock(clock.clone());
+
+    let wf = |run_id: &'static str, r: Runner<MemoryStore>| async move {
+        r.run(run_id, |ctx| async move {
+            let val: String = ctx.wait_for_signal("approval", Some(5_000)).await?;
+            Ok(val)
+        })
+        .await
+    };
+
+    // 1. Timeout path
+    assert_eq!(wf("sig-timeout", runner.clone()).await.unwrap_err().code(), "ERR_RUN_SUSPENDED");
+    assert_eq!(runner.list_due_runs(10).await.unwrap(), Vec::<String>::new());
+
+    clock.advance(5_000);
+    assert_eq!(runner.list_due_runs(10).await.unwrap(), vec!["sig-timeout"]);
+    let err = wf("sig-timeout", runner.clone()).await.unwrap_err();
+    assert_eq!(err.code(), "ERR_SIGNAL_TIMEOUT");
+
+    // 2. Signal delivered before deadline succeeds
+    clock.set(20_000);
+    assert_eq!(wf("sig-ok", runner.clone()).await.unwrap_err().code(), "ERR_RUN_SUSPENDED");
+    clock.advance(2_000);
+    runner.signal("sig-ok", "approval", &"approved").await.unwrap();
+    assert_eq!(wf("sig-ok", runner).await.unwrap(), "approved");
+}
+
+#[tokio::test]
+async fn wake_index_and_poller_wakes_due_runs() {
+    let store = MemoryStore::new();
+    let clock = Arc::new(MockClock::new(1_000));
+    let runner = Runner::new(store, RunnerConfig::default()).with_clock(clock.clone());
+
+    let _ = runner.run("due-a", |ctx| async move { ctx.sleep("s", 2_000).await }).await;
+    let _ = runner.run("due-b", |ctx| async move { ctx.sleep("s", 5_000).await }).await;
+    let _ = runner.run("sig-c", |ctx| async move {
+        let _: i32 = ctx.wait_for_signal("go", None).await?;
+        Ok(())
+    }).await;
+
+    // Delivering signal puts sig-c into wake index immediately
+    runner.signal("sig-c", "go", &42).await.unwrap();
+    clock.advance(2_500);
+
+    let poller = WakePoller::new(runner.clone(), 10);
+    let woken = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let w = woken.clone();
+    let dispatched = poller
+        .poll_once(move |rid| {
+            let ww = w.clone();
+            async move {
+                ww.lock().await.push(rid);
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    assert!(dispatched.contains(&"sig-c".to_string()));
+    assert!(dispatched.contains(&"due-a".to_string()));
+    assert!(!dispatched.contains(&"due-b".to_string()));
+}
+
+#[tokio::test]
+async fn lifecycle_cancel_delete_retention_and_blob_gc() {
+    let store = MemoryStore::new();
+    let clock = Arc::new(MockClock::new(100_000));
+    let runner = Runner::new(store.clone(), RunnerConfig::default()).with_clock(clock.clone());
+
+    // Parent run with >16 KiB blob
+    let big_parent = "P".repeat(24_000);
+    let bp = big_parent.clone();
+    let _: String = runner
+        .run("parent", |ctx| async move {
+            let b = bp.clone();
+            ctx.step("big", move || {
+                let bb = b.clone();
+                async move { Ok(bb) }
+            })
+            .await
+        })
+        .await
+        .unwrap();
+
+    // Child fork referencing parent
+    runner.fork("parent", ForkOptions::from_name("big", "child")).await.unwrap();
+    // Deleting parent without force fails
+    assert_eq!(runner.delete("parent", false).await.unwrap_err().code(), "ERR_INVALID_ARGUMENT");
+
+    // Cancel a suspended run and verify resume rejects with ERR_RUN_CANCELLED
+    let _ = runner.run("to-cancel", |ctx| async move { ctx.sleep("w", 99_000).await }).await;
+    runner.cancel("to-cancel", Some("user aborted")).await.unwrap();
+    let cancel_err = runner.run("to-cancel", |ctx| async move { ctx.sleep("w", 99_000).await }).await.unwrap_err();
+    assert_eq!(cancel_err.code(), "ERR_RUN_CANCELLED");
+
+    // Create old run with orphan blob after pruning
+    let orphan_blob = "O".repeat(24_000);
+    let ob = orphan_blob.clone();
+    let _: String = runner
+        .run("expired-leaf", |ctx| async move {
+            let b = ob.clone();
+            ctx.step("big", move || {
+                let bb = b.clone();
+                async move { Ok(bb) }
+            })
+            .await
+        })
+        .await
+        .unwrap();
+
+    clock.advance(50_000);
+    // Keep "child" fresh so "parent" is protected by retention!
+    runner.run("child", |ctx| async move {
+        let _: String = ctx.step("big", || async { Ok("child-val".into()) }).await?;
+        Ok(())
+    }).await.unwrap();
+
+    let prune = runner
+        .prune_runs(RetentionPolicy {
+            older_than_ms: 10_000,
+            statuses: vec![RunStatus::Completed, RunStatus::Cancelled],
+        })
+        .await
+        .unwrap();
+    assert!(prune.deleted_runs.contains(&"expired-leaf".to_string()));
+    assert!(prune.deleted_runs.contains(&"to-cancel".to_string()));
+    assert!(prune.skipped_with_children.contains(&"parent".to_string()));
+
+    let gc = runner.gc_blobs().await.unwrap();
+    assert_eq!(gc.deleted_blobs.len(), 1);
+    assert_eq!(gc.retained_blobs, 1);
+}
+
+#[tokio::test]
+async fn parallel_steps_concurrent_execution_and_partial_crash_recovery() {
+    let store = MemoryStore::new();
+    let runner = Runner::new(store, RunnerConfig::default());
+    let b1_calls = Arc::new(AtomicU32::new(0));
+    let b2_calls = Arc::new(AtomicU32::new(0));
+    let fail_b2 = Arc::new(AtomicBool::new(true));
+
+    let run_wf = |c1: Arc<AtomicU32>, c2: Arc<AtomicU32>, f2: Arc<AtomicBool>, r: Runner<MemoryStore>| async move {
+        r.run("par-1", |ctx| async move {
+            let res = ctx
+                .parallel::<String>(
+                    "fanout",
+                    vec![
+                        (
+                            "docs",
+                            Box::pin({
+                                let cc = c1.clone();
+                                async move {
+                                    cc.fetch_add(1, Ordering::SeqCst);
+                                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                                    Ok("docs-ok".into())
+                                }
+                            }),
+                        ),
+                        (
+                            "metrics",
+                            Box::pin({
+                                let cc = c2.clone();
+                                let ff = f2.clone();
+                                async move {
+                                    cc.fetch_add(1, Ordering::SeqCst);
+                                    if ff.swap(false, Ordering::SeqCst) {
+                                        return Err(ForkstepError::Storage("b2 transient crash".into()));
+                                    }
+                                    Ok("metrics-ok".into())
+                                }
+                            }),
+                        ),
+                    ],
+                )
+                .await?;
+            Ok(res)
+        })
+        .await
+    };
+
+    // First run: "docs" completes & commits, "metrics" fails
+    assert!(run_wf(b1_calls.clone(), b2_calls.clone(), fail_b2.clone(), runner.clone()).await.is_err());
+    assert_eq!(b1_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(b2_calls.load(Ordering::SeqCst), 1);
+
+    // Resume: "docs" replays with ZERO re-execution; only "metrics" runs!
+    let out = run_wf(b1_calls.clone(), b2_calls.clone(), fail_b2.clone(), runner).await.unwrap();
+    assert_eq!(out["docs"], "docs-ok");
+    assert_eq!(out["metrics"], "metrics-ok");
+    assert_eq!(b1_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(b2_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn workflow_versioning_replays_legacy_v0_and_runs_new_v1() {
+    let store = MemoryStore::new();
+    let runner = Runner::new(store, RunnerConfig::default());
+
+    // 1. Legacy run recorded BEFORE version marker existed
+    runner
+        .run("legacy-run", |ctx| async move {
+            let _: String = ctx.step("old-step", || async { Ok("legacy".into()) }).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // New code with ctx.version("prompt-upgrade", 0, 1) replays legacy run as v0!
+    let legacy_ver = runner
+        .run("legacy-run", |ctx| async move {
+            let v = ctx.version("prompt-upgrade", 0, 1).await?;
+            if v == 0 {
+                let s: String = ctx.step("old-step", || async { Err::<String, _>(ForkstepError::Storage("no".into())) }).await?;
+                assert_eq!(s, "legacy");
+            } else {
+                let _: String = ctx.step("new-step", || async { Ok("new".into()) }).await?;
+            }
+            Ok(v)
+        })
+        .await
+        .unwrap();
+    assert_eq!(legacy_ver, 0);
+
+    // 2. Fresh run executes v1 and persists VersionMarker
+    let fresh_ver = runner
+        .run("fresh-run", |ctx| async move {
+            let v = ctx.version("prompt-upgrade", 0, 1).await?;
+            if v == 1 {
+                let _: String = ctx.step("new-step", || async { Ok("new".into()) }).await?;
+            }
+            Ok(v)
+        })
+        .await
+        .unwrap();
+    assert_eq!(fresh_ver, 1);
+}
+
+#[tokio::test]
+async fn privacy_encryption_key_rotation_and_field_redaction() {
+    let store = MemoryStore::new();
+    let k1 = KeyRing::from_hex("k1", &"aa".repeat(32)).unwrap();
+    let runner_k1 = Runner::new(
+        store.clone(),
+        RunnerConfig {
+            encryption: Some(k1),
+            redaction: Some(RedactionPolicy::from_fields(["api_key"])),
+            ..Default::default()
+        },
+    );
+
+    let secret_payload = serde_json::json!({ "answer": "42", "api_key": "sk-super-secret" });
+    let out: serde_json::Value = runner_k1
+        .run("priv-1", |ctx| async move {
+            let p = secret_payload.clone();
+            ctx.step("llm", move || {
+                let pp = p.clone();
+                async move { Ok(pp) }
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(out["answer"], "42");
+
+    // Verify decoded StepCompleted payload is FSE1-encrypted with neither secret nor answer in plaintext!
+    let raw_events = store.load_events("priv-1", None).await.unwrap();
+    let llm_ev = raw_events
+        .iter()
+        .map(|raw| forkstep_core::decode_event(raw).unwrap())
+        .find(|ev| ev.step_key == "llm#0" && ev.kind == forkstep_core::EventKind::StepCompleted)
+        .expect("missing llm#0 StepCompleted event");
+    let raw_payload = match llm_ev.payload.expect("missing payload") {
+        forkstep_core::EventPayload::InlineCbor { bytes } => bytes,
+        other => panic!("expected InlineCbor encrypted payload, got {other:?}"),
+    };
+    assert!(raw_payload.starts_with(b"FSE1"));
+    let as_lossy = String::from_utf8_lossy(&raw_payload);
+    assert!(!as_lossy.contains("sk-super-secret"));
+    assert!(!as_lossy.contains("42"));
+
+    // Key rotation: k2 ring retaining k1 can decrypt & replay, returning redacted api_key!
+    let k2_rotated = KeyRing::from_hex("k2", &"bb".repeat(32))
+        .unwrap()
+        .with_key_hex("k1", &"aa".repeat(32))
+        .unwrap();
+    let runner_k2 = Runner::new(
+        store,
+        RunnerConfig {
+            encryption: Some(k2_rotated),
+            ..Default::default()
+        },
+    );
+    let replayed: serde_json::Value = runner_k2
+        .run("priv-1", |ctx| async move {
+            ctx.step("llm", || async {
+                Err::<serde_json::Value, _>(ForkstepError::Storage("must replay".into()))
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(replayed["answer"], "42");
+    assert_eq!(replayed["api_key"], "[REDACTED]");
 }

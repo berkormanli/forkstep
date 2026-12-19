@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 	"unsafe"
 )
@@ -32,6 +33,15 @@ type RunnerConfig struct {
 	LeaseTTLMs           int64        `json:"lease_ttl_ms,omitempty"`
 	ReplayMode           string       `json:"replay_mode,omitempty"`
 	DefaultRetry         *RetryPolicy `json:"default_retry,omitempty"`
+	EncryptionKeyHex     string       `json:"encryption_key_hex,omitempty"`
+	EncryptionKeyID      string       `json:"encryption_key_id,omitempty"`
+	RedactFields         []string     `json:"redact_fields,omitempty"`
+}
+
+type GcReport struct {
+	ScannedBlobs  uint64   `json:"scanned_blobs"`
+	RetainedBlobs uint64   `json:"retained_blobs"`
+	DeletedBlobs  []string `json:"deleted_blobs"`
 }
 
 type RetryPolicy struct {
@@ -279,6 +289,112 @@ func (c *Context) RecordMetric(key string, value float64) error {
 	return err
 }
 
+func (c *Context) Version(changeID string, minSupported, maxSupported uint32) (uint32, error) {
+	cID := C.CString(changeID)
+	defer C.free(unsafe.Pointer(cID))
+	res, err := takeJSON(C.fs_session_version(c.ptr, cID, C.uint32_t(minSupported), C.uint32_t(maxSupported)))
+	if err != nil {
+		return 0, err
+	}
+	v, _ := res["value"].(float64)
+	return uint32(v), nil
+}
+
+// Parallel executes named branch callbacks concurrently under a single replay-stable group.
+func Parallel[T any](ctx *Context, groupName string, tasks map[string]func() (T, error)) (map[string]T, error) {
+	cGroup := C.CString(groupName)
+	defer C.free(unsafe.Pointer(cGroup))
+	gres, err := takeJSON(C.fs_session_begin_parallel_group(ctx.ptr, cGroup))
+	if err != nil {
+		return nil, err
+	}
+	groupKey, _ := gres["group_key"].(string)
+	cGroupKey := C.CString(groupKey)
+	defer C.free(unsafe.Pointer(cGroupKey))
+
+	type branchOutcome struct {
+		name string
+		val  T
+		err  error
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	outcomes := make(chan branchOutcome, len(tasks))
+
+	for name, fn := range tasks {
+		wg.Add(1)
+		go func(branchName string, branchFn func() (T, error)) {
+			defer wg.Done()
+			cBranch := C.CString(branchName)
+			mu.Lock()
+			bres, bErr := takeJSON(C.fs_session_begin_parallel_branch(ctx.ptr, cGroupKey, cBranch))
+			mu.Unlock()
+			C.free(unsafe.Pointer(cBranch))
+			if bErr != nil {
+				outcomes <- branchOutcome{name: branchName, err: bErr}
+				return
+			}
+			if action, _ := bres["action"].(string); action == "replay" {
+				b64, _ := bres["payload_b64"].(string)
+				raw, decErr := base64.StdEncoding.DecodeString(b64)
+				if decErr != nil {
+					outcomes <- branchOutcome{name: branchName, err: decErr}
+					return
+				}
+				var val T
+				if umErr := json.Unmarshal(raw, &val); umErr != nil {
+					outcomes <- branchOutcome{name: branchName, err: umErr}
+					return
+				}
+				outcomes <- branchOutcome{name: branchName, val: val}
+				return
+			}
+			stepKey, _ := bres["step_key"].(string)
+			seqF, _ := bres["seq"].(float64)
+			startedF, _ := bres["started_at_ms"].(float64)
+			val, fnErr := branchFn()
+			if fnErr != nil {
+				outcomes <- branchOutcome{name: branchName, err: fnErr}
+				return
+			}
+			raw, mErr := json.Marshal(val)
+			if mErr != nil {
+				outcomes <- branchOutcome{name: branchName, err: mErr}
+				return
+			}
+			cKey := C.CString(stepKey)
+			cB64 := C.CString(base64.StdEncoding.EncodeToString(raw))
+			mu.Lock()
+			_, cErr := takeJSON(C.fs_session_complete_step(ctx.ptr, cKey, C.uint64_t(uint64(seqF)), cB64, C.int64_t(int64(startedF)), 1))
+			mu.Unlock()
+			C.free(unsafe.Pointer(cKey))
+			C.free(unsafe.Pointer(cB64))
+			if cErr != nil {
+				outcomes <- branchOutcome{name: branchName, err: cErr}
+				return
+			}
+			outcomes <- branchOutcome{name: branchName, val: val}
+		}(name, fn)
+	}
+
+	wg.Wait()
+	close(outcomes)
+
+	out := make(map[string]T, len(tasks))
+	for o := range outcomes {
+		if o.err != nil {
+			return nil, o.err
+		}
+		out[o.name] = o.val
+	}
+
+	if _, err := takeJSON(C.fs_session_finish_parallel_group(ctx.ptr, cGroupKey)); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (r *Runner) Fork(sourceRunID string, opts ForkOptions) (*ForkHandle, error) {
 	payload := map[string]any{
 		"from_step":  opts.FromStep,
@@ -341,4 +457,66 @@ func (r *Runner) Inspect(runID string) (*RunTrace, error) {
 		return nil, err
 	}
 	return &tr, nil
+}
+
+func (r *Runner) ListRuns() ([]string, error) {
+	res, err := takeJSON(C.fs_runner_list_runs(r.ptr))
+	if err != nil {
+		return nil, err
+	}
+	rb, _ := json.Marshal(res["runs"])
+	var runs []string
+	if err := json.Unmarshal(rb, &runs); err != nil {
+		return nil, err
+	}
+	return runs, nil
+}
+
+func (r *Runner) ListDueRuns(limit uint64) ([]string, error) {
+	res, err := takeJSON(C.fs_runner_list_due_runs(r.ptr, C.uint64_t(limit)))
+	if err != nil {
+		return nil, err
+	}
+	rb, _ := json.Marshal(res["runs"])
+	var runs []string
+	if err := json.Unmarshal(rb, &runs); err != nil {
+		return nil, err
+	}
+	return runs, nil
+}
+
+func (r *Runner) Cancel(runID, reason string) error {
+	cRun := C.CString(runID)
+	defer C.free(unsafe.Pointer(cRun))
+	var cReason *C.char
+	if reason != "" {
+		cReason = C.CString(reason)
+		defer C.free(unsafe.Pointer(cReason))
+	}
+	_, err := takeJSON(C.fs_runner_cancel(r.ptr, cRun, cReason))
+	return err
+}
+
+func (r *Runner) Delete(runID string, force bool) error {
+	cRun := C.CString(runID)
+	defer C.free(unsafe.Pointer(cRun))
+	forceInt := C.int(0)
+	if force {
+		forceInt = 1
+	}
+	_, err := takeJSON(C.fs_runner_delete(r.ptr, cRun, forceInt))
+	return err
+}
+
+func (r *Runner) GCBlobs() (*GcReport, error) {
+	res, err := takeJSON(C.fs_runner_gc_blobs(r.ptr))
+	if err != nil {
+		return nil, err
+	}
+	rb, _ := json.Marshal(res["report"])
+	var report GcReport
+	if err := json.Unmarshal(rb, &report); err != nil {
+		return nil, err
+	}
+	return &report, nil
 }

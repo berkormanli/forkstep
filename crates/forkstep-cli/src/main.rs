@@ -9,7 +9,11 @@ fn usage() {
         "forkstep — Durable execution & time-travel replay inspector\n\n\
          USAGE:\n\
          \tforkstep inspect <run_id> --store <path|s3://...> [--json]\n\
-         \tforkstep list --store <path|s3://...>\n"
+         \tforkstep list --store <path|s3://...> [--json]\n\
+         \tforkstep due --store <path|s3://...> [--limit N] [--json]\n\
+         \tforkstep cancel <run_id> --store <path|s3://...> [--reason TEXT]\n\
+         \tforkstep delete <run_id> --store <path|s3://...> [--force]\n\
+         \tforkstep gc --store <path|s3://...> [--json]\n"
     );
 }
 
@@ -72,6 +76,9 @@ async fn run_cmd(args: &[String]) -> Result<(), String> {
     let cmd = args[0].as_str();
     let mut store_uri = "./runs.db".to_string();
     let mut json_mode = false;
+    let mut force = false;
+    let mut reason: Option<String> = None;
+    let mut limit: usize = 100;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -84,6 +91,21 @@ async fn run_cmd(args: &[String]) -> Result<(), String> {
                 }
                 store_uri = args[i].clone();
             }
+            "--reason" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--reason requires a value".into());
+                }
+                reason = Some(args[i].clone());
+            }
+            "--limit" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--limit requires a value".into());
+                }
+                limit = args[i].parse().map_err(|_| "--limit must be a positive integer".to_string())?;
+            }
+            "--force" => force = true,
             "--json" => json_mode = true,
             "--help" | "-h" => {
                 usage();
@@ -97,11 +119,11 @@ async fn run_cmd(args: &[String]) -> Result<(), String> {
     if store_uri.starts_with("s3://") {
         let store = S3Store::from_uri(&store_uri).map_err(|e| e.to_string())?;
         let runner = Runner::new(store, RunnerConfig::default());
-        exec_with_runner(cmd, &positional, json_mode, &runner).await
+        exec_with_runner(cmd, &positional, json_mode, force, reason.as_deref(), limit, &runner).await
     } else {
         let store = SqliteStore::open(&store_uri).map_err(|e| e.to_string())?;
         let runner = Runner::new(store, RunnerConfig::default());
-        exec_with_runner(cmd, &positional, json_mode, &runner).await
+        exec_with_runner(cmd, &positional, json_mode, force, reason.as_deref(), limit, &runner).await
     }
 }
 
@@ -109,6 +131,9 @@ async fn exec_with_runner<S: forkstep_store::TapeStore + 'static>(
     cmd: &str,
     positional: &[String],
     json_mode: bool,
+    force: bool,
+    reason: Option<&str>,
+    limit: usize,
     runner: &Runner<S>,
 ) -> Result<(), String> {
     match cmd {
@@ -133,6 +158,47 @@ async fn exec_with_runner<S: forkstep_store::TapeStore + 'static>(
                 for r in runs {
                     println!("{r}");
                 }
+            }
+            Ok(())
+        }
+        "due" => {
+            let runs = runner.list_due_runs(limit).await.map_err(|e| e.to_string())?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&runs).unwrap());
+            } else {
+                for r in runs {
+                    println!("{r}");
+                }
+            }
+            Ok(())
+        }
+        "cancel" => {
+            let run_id = positional
+                .first()
+                .ok_or_else(|| "usage: forkstep cancel <run_id> --store <path> [--reason TEXT]".to_string())?;
+            runner.cancel(run_id, reason).await.map_err(|e| e.to_string())?;
+            println!("cancelled {run_id}");
+            Ok(())
+        }
+        "delete" => {
+            let run_id = positional
+                .first()
+                .ok_or_else(|| "usage: forkstep delete <run_id> --store <path> [--force]".to_string())?;
+            runner.delete(run_id, force).await.map_err(|e| e.to_string())?;
+            println!("deleted {run_id}");
+            Ok(())
+        }
+        "gc" => {
+            let report = runner.gc_blobs().await.map_err(|e| e.to_string())?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "scanned={} retained={} deleted={}",
+                    report.scanned_blobs,
+                    report.retained_blobs,
+                    report.deleted_blobs.len()
+                );
             }
             Ok(())
         }

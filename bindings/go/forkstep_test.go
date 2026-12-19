@@ -4,7 +4,9 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func Test1CrashRecoveryForkOverridesAndInspect(t *testing.T) {
@@ -242,5 +244,134 @@ func Test5RetriesExhaustionAndBlobOffload(t *testing.T) {
 		return e
 	}); err != nil || gotBig != big {
 		t.Fatalf("blob roundtrip failed: len=%d err=%v", len(gotBig), err)
+	}
+}
+
+func Test6TimeoutWakeLifecycleParallelVersionAndPrivacy(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "go_v2.db")
+	runner, err := CreateRunner(RunnerConfig{
+		Store:            db,
+		EncryptionKeyHex: strings.Repeat("01", 32),
+		EncryptionKeyID:  "k1",
+		RedactFields:     []string{"api_key"},
+	})
+	if err != nil {
+		t.Fatalf("CreateRunner failed: %v", err)
+	}
+	defer runner.Close()
+
+	// wait_for_signal timeout + wake index
+	sigWf := func() error {
+		return runner.Run("go-timeout", func(ctx *Context) error {
+			var out map[string]any
+			return ctx.WaitForSignal("never", 40, &out)
+		})
+	}
+	err = sigWf()
+	var fe *Error
+	if !errors.As(err, &fe) || fe.Code != "ERR_RUN_SUSPENDED" {
+		t.Fatalf("expected ERR_RUN_SUSPENDED, got %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	due, err := runner.ListDueRuns(50)
+	if err != nil {
+		t.Fatalf("ListDueRuns failed: %v", err)
+	}
+	foundDue := false
+	for _, id := range due {
+		if id == "go-timeout" {
+			foundDue = true
+		}
+	}
+	if !foundDue {
+		t.Fatalf("expected go-timeout in due runs, got %v", due)
+	}
+	err = sigWf()
+	if !errors.As(err, &fe) || fe.Code != "ERR_SIGNAL_TIMEOUT" {
+		t.Fatalf("expected ERR_SIGNAL_TIMEOUT, got %v", err)
+	}
+
+	// parallel + version + redaction
+	var aCalls, bCalls int32
+	var failB int32 = 1
+	parWf := func() (map[string]map[string]any, error) {
+		var res map[string]map[string]any
+		e := runner.Run("go-par", func(ctx *Context) error {
+			v, vErr := ctx.Version("v2-change", 1, 2)
+			if vErr != nil {
+				return vErr
+			}
+			if v != 2 {
+				return errors.New("expected version 2")
+			}
+			r, pErr := Parallel(ctx, "fan", map[string]func() (map[string]any, error){
+				"a": func() (map[string]any, error) {
+					atomic.AddInt32(&aCalls, 1)
+					return map[string]any{"api_key": "sk-secret", "val": 10}, nil
+				},
+				"b": func() (map[string]any, error) {
+					atomic.AddInt32(&bCalls, 1)
+					if atomic.CompareAndSwapInt32(&failB, 1, 0) {
+						return nil, errors.New("transient branch error")
+					}
+					return map[string]any{"api_key": "sk-secret-2", "val": 20}, nil
+				},
+			})
+			res = r
+			return pErr
+		})
+		return res, e
+	}
+	if _, err := parWf(); err == nil {
+		t.Fatal("expected first parallel run to fail on branch b")
+	}
+	res, err := parWf()
+	if err != nil {
+		t.Fatalf("second parallel run failed: %v", err)
+	}
+	if atomic.LoadInt32(&aCalls) != 1 || atomic.LoadInt32(&bCalls) != 2 {
+		t.Fatalf("unexpected call counts: a=%d b=%d", aCalls, bCalls)
+	}
+	if res["a"]["api_key"] != "[REDACTED]" {
+		t.Fatalf("expected api_key to be redacted, got %+v", res["a"])
+	}
+
+	// cancel, delete, list_runs, gc_blobs
+	if err := runner.Cancel("go-timeout", "cleanup"); err != nil {
+		t.Fatalf("Cancel failed: %v", err)
+	}
+	tr, err := runner.Inspect("go-timeout")
+	if err != nil || tr.Status != "cancelled" {
+		t.Fatalf("expected cancelled trace, got %+v err=%v", tr, err)
+	}
+	if err := runner.Delete("go-timeout", false); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	runs, err := runner.ListRuns()
+	if err != nil {
+		t.Fatalf("ListRuns failed: %v", err)
+	}
+	for _, id := range runs {
+		if id == "go-timeout" {
+			t.Fatal("deleted run still present in ListRuns")
+		}
+	}
+
+	big := strings.Repeat("G", 32_768)
+	if err := runner.Run("go-gc", func(ctx *Context) error {
+		_, e := Step(ctx, "huge", func() (string, error) { return big, nil })
+		return e
+	}); err != nil {
+		t.Fatalf("go-gc run failed: %v", err)
+	}
+	if err := runner.Delete("go-gc", false); err != nil {
+		t.Fatalf("Delete go-gc failed: %v", err)
+	}
+	rep, err := runner.GCBlobs()
+	if err != nil {
+		t.Fatalf("GCBlobs failed: %v", err)
+	}
+	if len(rep.DeletedBlobs) < 1 {
+		t.Fatalf("expected at least 1 deleted blob, got %+v", rep)
 	}
 }

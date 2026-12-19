@@ -154,3 +154,71 @@ def test_6_lease_fencing(tmp_path):
         return "ok"
 
     assert r_a.run_sync("leased", lambda ctx: ctx.step_sync("hold", contested)) == "ok"
+
+
+def test_7_timeout_wake_index_lifecycle_gc_parallel_version_and_privacy(tmp_path):
+    db = str(tmp_path / "py_v2.db")
+    runner = create_runner(
+        store=db,
+        encryption_key_hex="01" * 32,
+        encryption_key_id="k1",
+        redact_fields=["api_key"],
+    )
+
+    # wait_for_signal timeout
+    async def sig_timeout_wf(ctx):
+        return await ctx.wait_for_signal("never", timeout_ms=40)
+
+    with pytest.raises(ForkstepError) as ei:
+        asyncio.run(runner.run("py-timeout", sig_timeout_wf))
+    assert ei.value.code == "ERR_RUN_SUSPENDED"
+
+    import time
+
+    time.sleep(0.06)
+    assert "py-timeout" in runner.list_due_runs(50)
+
+    with pytest.raises(ForkstepError) as ei2:
+        asyncio.run(runner.run("py-timeout", sig_timeout_wf))
+    assert ei2.value.code == "ERR_SIGNAL_TIMEOUT"
+
+    # parallel steps + version + redaction
+    calls = {"a": 0, "b": 0}
+    fail_b = {"yes": True}
+
+    async def par_wf(ctx):
+        v = ctx.version("v2-change", 1, 2)
+        assert v == 2
+
+        async def do_a():
+            calls["a"] += 1
+            return {"api_key": "sk-secret", "val": 10}
+
+        async def do_b():
+            calls["b"] += 1
+            if fail_b["yes"]:
+                fail_b["yes"] = False
+                raise RuntimeError("transient branch error")
+            return {"api_key": "sk-secret-2", "val": 20}
+
+        return await ctx.parallel("fan", {"a": do_a, "b": do_b})
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(runner.run("py-par", par_wf))
+    res = asyncio.run(runner.run("py-par", par_wf))
+    assert calls["a"] == 1
+    assert calls["b"] == 2
+    assert res["a"]["api_key"] == "[REDACTED]"
+    assert res["b"]["val"] == 20
+
+    # cancel, delete, gc_blobs
+    runner.cancel("py-timeout", reason="cleanup")
+    assert runner.inspect("py-timeout")["status"] == "cancelled"
+    runner.delete("py-timeout")
+    assert "py-timeout" not in runner.list_runs()
+
+    big = "Z" * 32_768
+    runner.run_sync("py-gc", lambda ctx: ctx.step_sync("big", lambda: big))
+    runner.delete("py-gc")
+    report = runner.gc_blobs()
+    assert len(report["deleted_blobs"]) >= 1

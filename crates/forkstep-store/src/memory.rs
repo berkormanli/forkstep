@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use forkstep_core::{ForkstepError, Result, RunHead};
@@ -10,9 +10,11 @@ struct Inner {
     heads: BTreeMap<String, (RunHead, u64)>,
     events: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
     blobs: BTreeMap<String, Vec<u8>>,
+    wakes: BTreeSet<(i64, String)>,
 }
 
-/// Thread-safe, WASM-portable in-memory `TapeStore` with strict CAS ETag fencing.
+/// Thread-safe, WASM-portable in-memory `TapeStore` with strict CAS ETag fencing,
+/// wake index, and lifecycle/GC support.
 #[derive(Clone, Default)]
 pub struct MemoryStore {
     inner: Arc<Mutex<Inner>>,
@@ -143,5 +145,69 @@ impl TapeStore for MemoryStore {
             .lock()
             .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
         Ok(guard.heads.keys().cloned().collect())
+    }
+
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
+        guard.wakes.insert((wake_at_ms, run_id.to_string()));
+        Ok(())
+    }
+
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
+        guard.wakes.remove(&(wake_at_ms, run_id.to_string()));
+        Ok(())
+    }
+
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (ts, rid) in &guard.wakes {
+            if *ts > now_ms || out.len() >= limit {
+                break;
+            }
+            if seen.insert(rid.clone()) {
+                out.push(rid.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
+        guard.heads.remove(run_id);
+        guard.events.remove(run_id);
+        guard.wakes.retain(|(_, rid)| rid != run_id);
+        Ok(())
+    }
+
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
+        Ok(guard.blobs.keys().cloned().collect())
+    }
+
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForkstepError::Storage("memory store lock poisoned".into()))?;
+        guard.blobs.remove(hash);
+        Ok(())
     }
 }

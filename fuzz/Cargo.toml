@@ -1,0 +1,22 @@
+[package]
+name = "forkstep-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+forkstep-core = { path = "../crates/forkstep-core" }
+
+[[bin]]
+name = "fuzz_decode_event"
+path = "fuzz_targets/fuzz_decode_event.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_decode_blob"
+path = "fuzz_targets/fuzz_decode_blob.rs"
+doc = false

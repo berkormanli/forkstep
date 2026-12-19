@@ -5,6 +5,10 @@ export declare class NativeRunner {
   signal(runId: string, signalName: string, payloadB64: string): Promise<void>;
   inspect(runId: string): Promise<string>;
   listRuns(): Promise<string[]>;
+  listDueRuns(limit?: number | null): Promise<string[]>;
+  cancel(runId: string, reason?: string | null): Promise<void>;
+  deleteRun(runId: string, force?: boolean | null): Promise<void>;
+  gcBlobs(): Promise<string>;
 }
 
 export declare class NativeSession {
@@ -29,6 +33,10 @@ export declare class NativeSession {
   recordMetric(key: string, value: number): Promise<void>;
   sleep(name: string, durationMs: number): Promise<void>;
   waitForSignal(name: string, timeoutMs?: number | null): Promise<string>;
+  version(changeId: string, minSupported: number, maxSupported: number): Promise<number>;
+  beginParallelGroup(groupName: string): Promise<string>;
+  beginParallelBranch(groupKey: string, branchName: string): Promise<string>;
+  finishParallelGroup(groupKey: string): Promise<void>;
   finishOk(): Promise<void>;
   finishErr(errorCode: string, message: string): Promise<void>;
 }

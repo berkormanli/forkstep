@@ -1,17 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
 use forkstep_core::{
-    encode_blob, encode_event, from_cbor, to_canonical_cbor, EventKind, EventMetrics, EventPayload,
-    ForkParent, ForkstepError, Result, RunHead, RunStatus, StepEvent,
+    encode_blob, encode_event, encrypt_payload, from_cbor, redact_payload_bytes,
+    to_canonical_cbor, EventKind, EventMetrics, EventPayload, ForkParent, ForkstepError, Result,
+    RunHead, RunStatus, StepEvent,
 };
 use forkstep_store::TapeStore;
-use serde::{de::DeserializeOwned, Serialize};
+use futures::future::BoxFuture;
 use futures::lock::Mutex;
+use serde::{de::DeserializeOwned, Serialize};
 
 use crate::clock::{Clock, SystemClock};
-use crate::config::{ForkHandle, ForkOptions, RunnerConfig, StepOptions, StepSelector};
+use crate::config::{
+    ForkHandle, ForkOptions, GcReport, PruneReport, RetentionPolicy, RunnerConfig, StepOptions,
+    StepSelector,
+};
 use crate::session::{resolve_ancestry_events, FailDecision, RunSession, StepDecision};
 use crate::trace::{RunTrace, TraceStep};
 
@@ -227,23 +232,33 @@ impl<S: TapeStore + 'static> Runner<S> {
             Some(p) if head.latest_seq == 0 => p.fork_seq + 1,
             _ => head.latest_seq + 1,
         };
+        let step_key = format!("__signal:{signal_name}");
 
-        let payload = if raw_cbor.len() > self.config.inline_threshold_bytes {
-            let (hash, comp) = encode_blob(&raw_cbor)?;
+        let mut processed = if let Some(policy) = &self.config.redaction {
+            redact_payload_bytes(&raw_cbor, policy)
+        } else {
+            raw_cbor
+        };
+        if let Some(kr) = &self.config.encryption {
+            processed = encrypt_payload(kr, run_id, &step_key, &processed, next_seq)?;
+        }
+
+        let payload = if processed.len() > self.config.inline_threshold_bytes {
+            let (hash, comp) = encode_blob(&processed)?;
             self.store
-                .put_blob(&hash, raw_cbor.len() as u64, comp)
+                .put_blob(&hash, processed.len() as u64, comp)
                 .await?;
             EventPayload::BlobRef {
                 hash,
-                raw_len: raw_cbor.len() as u64,
+                raw_len: processed.len() as u64,
             }
         } else {
-            EventPayload::InlineCbor { bytes: raw_cbor }
+            EventPayload::InlineCbor { bytes: processed }
         };
 
         let ev = StepEvent {
             seq: next_seq,
-            step_key: format!("__signal:{signal_name}"),
+            step_key,
             kind: EventKind::SignalReceived,
             attempt: 1,
             started_at_ms: now,
@@ -259,10 +274,185 @@ impl<S: TapeStore + 'static> Runner<S> {
         let encoded = encode_event(&ev, self.config.compress_events)?;
         self.store.append_event(run_id, next_seq, encoded).await?;
 
+        let should_wake = head.status == RunStatus::Suspended;
+        if should_wake {
+            if let Some(prev) = head.wake_at_ms {
+                let _ = self.store.delete_wake_entry(prev, run_id).await;
+            }
+            head.wake_at_ms = Some(now);
+        }
+        head.latest_seq = next_seq;
+        head.updated_at_ms = now;
+        self.store.put_head_cas(&head, Some(&etag)).await?;
+        if should_wake {
+            self.store.put_wake_entry(now, run_id).await?;
+        }
+        Ok(())
+    }
+
+    /// List suspended/signaled runs due to wake at or before current clock time.
+    pub async fn list_due_runs(&self, limit: usize) -> Result<Vec<String>> {
+        self.store.list_due_runs(self.clock.now_ms(), limit).await
+    }
+
+    /// Cancel a run, append `run_cancelled`, release any active lease, and clear wake entries.
+    pub async fn cancel(&self, run_id: &str, reason: Option<&str>) -> Result<()> {
+        let (mut head, etag) = self
+            .store
+            .get_head(run_id)
+            .await?
+            .ok_or_else(|| ForkstepError::NotFound(format!("run `{run_id}` not found")))?;
+        if head.status == RunStatus::Cancelled {
+            return Ok(());
+        }
+        let now = self.clock.now_ms();
+        let next_seq = match &head.parent {
+            Some(p) if head.latest_seq == 0 => p.fork_seq + 1,
+            _ => head.latest_seq + 1,
+        };
+        let ev = StepEvent {
+            seq: next_seq,
+            step_key: "__run_cancelled".to_string(),
+            kind: EventKind::RunCancelled,
+            attempt: 1,
+            started_at_ms: now,
+            finished_at_ms: now,
+            input_hash: None,
+            payload: None,
+            error: reason.map(|msg| forkstep_core::StepErrorRecord {
+                error_code: "ERR_RUN_CANCELLED".into(),
+                message: msg.to_string(),
+                retryable: false,
+            }),
+            wake_at_ms: None,
+            signal_name: None,
+            metrics: EventMetrics::default(),
+        };
+        let encoded = encode_event(&ev, self.config.compress_events)?;
+        self.store.append_event(run_id, next_seq, encoded).await?;
+        if let Some(w) = head.wake_at_ms.take() {
+            let _ = self.store.delete_wake_entry(w, run_id).await;
+        }
+        head.status = RunStatus::Cancelled;
+        head.lease = None;
         head.latest_seq = next_seq;
         head.updated_at_ms = now;
         self.store.put_head_cas(&head, Some(&etag)).await?;
         Ok(())
+    }
+
+    /// Delete a run permanently. Refuses to delete a parent run referenced by forks unless `force` is true.
+    pub async fn delete(&self, run_id: &str, force: bool) -> Result<()> {
+        if self.store.get_head(run_id).await?.is_none() {
+            return Err(ForkstepError::NotFound(format!("run `{run_id}` not found")));
+        }
+        if !force {
+            for other in self.store.list_runs().await? {
+                if other == run_id {
+                    continue;
+                }
+                if let Some((h, _)) = self.store.get_head(&other).await? {
+                    if h.parent.as_ref().map(|p| p.run_id.as_str()) == Some(run_id) {
+                        return Err(ForkstepError::InvalidArgument(format!(
+                            "cannot delete run `{run_id}` because forked child `{other}` depends on it (pass force=true to override)"
+                        )));
+                    }
+                }
+            }
+        }
+        self.store.delete_run(run_id).await
+    }
+
+    /// Prune expired terminal runs in safe leaf-first order so live fork ancestry is preserved.
+    pub async fn prune_runs(&self, policy: RetentionPolicy) -> Result<PruneReport> {
+        let cutoff = self.clock.now_ms() - policy.older_than_ms;
+        let run_ids = self.store.list_runs().await?;
+        let mut heads: BTreeMap<String, RunHead> = BTreeMap::new();
+        for rid in &run_ids {
+            if let Some((h, _)) = self.store.get_head(rid).await? {
+                heads.insert(rid.clone(), h);
+            }
+        }
+
+        let mut report = PruneReport {
+            scanned_runs: heads.len(),
+            ..Default::default()
+        };
+
+        // Iterate until no more expired leaf runs can be deleted
+        loop {
+            let parents: HashSet<String> = heads
+                .values()
+                .filter_map(|h| h.parent.as_ref().map(|p| p.run_id.clone()))
+                .collect();
+            let candidates: Vec<String> = heads
+                .iter()
+                .filter(|(rid, h)| {
+                    policy.statuses.contains(&h.status)
+                        && h.updated_at_ms <= cutoff
+                        && !parents.contains(*rid)
+                })
+                .map(|(rid, _)| rid.clone())
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            for rid in candidates {
+                self.store.delete_run(&rid).await?;
+                heads.remove(&rid);
+                report.deleted_runs.push(rid);
+            }
+        }
+
+        let remaining_parents: HashSet<String> = heads
+            .values()
+            .filter_map(|h| h.parent.as_ref().map(|p| p.run_id.clone()))
+            .collect();
+        for (rid, h) in &heads {
+            if policy.statuses.contains(&h.status)
+                && h.updated_at_ms <= cutoff
+                && remaining_parents.contains(rid)
+            {
+                report.skipped_with_children.push(rid.clone());
+            }
+        }
+        Ok(report)
+    }
+
+    /// Garbage-collect unreferenced blobs across all surviving runs and fork overrides.
+    pub async fn gc_blobs(&self) -> Result<GcReport> {
+        let mut referenced: HashSet<String> = HashSet::new();
+        for rid in self.store.list_runs().await? {
+            if let Some((head, _)) = self.store.get_head(&rid).await? {
+                for ov in head.overrides.values() {
+                    if let EventPayload::BlobRef { hash, .. } = ov {
+                        referenced.insert(hash.clone());
+                    }
+                }
+            }
+            for raw in self.store.load_events(&rid, None).await? {
+                if let Ok(ev) = forkstep_core::decode_event(&raw) {
+                    if let Some(EventPayload::BlobRef { hash, .. }) = ev.payload {
+                        referenced.insert(hash);
+                    }
+                }
+            }
+        }
+
+        let all_blobs = self.store.list_blobs().await?;
+        let mut report = GcReport {
+            scanned_blobs: all_blobs.len(),
+            ..Default::default()
+        };
+        for hash in all_blobs {
+            if referenced.contains(&hash) {
+                report.retained_blobs += 1;
+            } else {
+                self.store.delete_blob(&hash).await?;
+                report.deleted_blobs.push(hash);
+            }
+        }
+        Ok(report)
     }
 
     /// Return the full DAG ancestry, step timeline, durations, and custom metrics for `run_id`.
@@ -470,5 +660,75 @@ impl<S: TapeStore + 'static> WorkflowContext<S> {
         for (k, v) in metrics {
             sess.record_metric(k, v);
         }
+    }
+
+    /// Safe workflow versioning helper (`ctx.version(change_id, min_supported, max_supported)`).
+    pub async fn version(
+        &self,
+        change_id: &str,
+        min_supported: u32,
+        max_supported: u32,
+    ) -> Result<u32> {
+        let mut sess = self.session.lock().await;
+        sess.version(change_id, min_supported, max_supported).await
+    }
+
+    /// Execute named branches concurrently and replay them order-independently on recovery.
+    pub async fn parallel<T>(
+        &self,
+        group_name: &str,
+        branches: Vec<(&str, BoxFuture<'_, Result<T>>)>,
+    ) -> Result<BTreeMap<String, T>>
+    where
+        T: Serialize + DeserializeOwned + Send,
+    {
+        let group_key = {
+            let mut sess = self.session.lock().await;
+            sess.begin_parallel_group(group_name)
+        };
+
+        let mut tasks = Vec::with_capacity(branches.len());
+        for (branch_name, fut) in branches {
+            let bname = branch_name.to_string();
+            let gkey = group_key.clone();
+            let sess_arc = Arc::clone(&self.session);
+            tasks.push(async move {
+                let decision = {
+                    let mut sess = sess_arc.lock().await;
+                    sess.begin_parallel_branch(&gkey, &bname).await?
+                };
+                match decision {
+                    StepDecision::Replay { payload_cbor, .. } => {
+                        let val: T = from_cbor(&payload_cbor)?;
+                        Ok::<(String, T), ForkstepError>((bname, val))
+                    }
+                    StepDecision::Execute { step_key, seq } => {
+                        let started_at_ms = {
+                            let sess = sess_arc.lock().await;
+                            sess.clock().now_ms()
+                        };
+                        let val = fut.await?;
+                        let raw_cbor = to_canonical_cbor(&val)?;
+                        let mut sess = sess_arc.lock().await;
+                        sess.complete_step(&step_key, seq, raw_cbor, started_at_ms, 1, None)
+                            .await?;
+                        Ok((bname, val))
+                    }
+                }
+            });
+        }
+
+        let results = futures::future::join_all(tasks).await;
+        {
+            let mut sess = self.session.lock().await;
+            sess.finish_parallel_group(&group_key);
+        }
+
+        let mut out = BTreeMap::new();
+        for res in results {
+            let (name, val) = res?;
+            out.insert(name, val);
+        }
+        Ok(out)
     }
 }

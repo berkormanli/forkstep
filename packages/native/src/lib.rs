@@ -74,6 +74,48 @@ impl TapeStore for StoreBackend {
             StoreBackend::S3(s) => s.list_runs().await,
         }
     }
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Sqlite(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::S3(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Sqlite(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::S3(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        match self {
+            StoreBackend::Memory(s) => s.list_due_runs(now_ms, limit).await,
+            StoreBackend::Sqlite(s) => s.list_due_runs(now_ms, limit).await,
+            StoreBackend::S3(s) => s.list_due_runs(now_ms, limit).await,
+        }
+    }
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_run(run_id).await,
+            StoreBackend::Sqlite(s) => s.delete_run(run_id).await,
+            StoreBackend::S3(s) => s.delete_run(run_id).await,
+        }
+    }
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        match self {
+            StoreBackend::Memory(s) => s.list_blobs().await,
+            StoreBackend::Sqlite(s) => s.list_blobs().await,
+            StoreBackend::S3(s) => s.list_blobs().await,
+        }
+    }
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_blob(hash).await,
+            StoreBackend::Sqlite(s) => s.delete_blob(hash).await,
+            StoreBackend::S3(s) => s.delete_blob(hash).await,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -84,6 +126,9 @@ struct PartialConfig {
     replay_mode: Option<ReplayMode>,
     compress_events: Option<bool>,
     worker_id: Option<String>,
+    encryption_key_hex: Option<String>,
+    encryption_key_id: Option<String>,
+    redact_fields: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +170,13 @@ impl NativeRunner {
                 if let Some(v) = p.replay_mode { cfg.replay_mode = v; }
                 if let Some(v) = p.compress_events { cfg.compress_events = v; }
                 if let Some(v) = p.worker_id { cfg.worker_id = v; }
+                if let Some(hex) = p.encryption_key_hex {
+                    let kid = p.encryption_key_id.unwrap_or_else(|| "default".into());
+                    cfg.encryption = Some(forkstep_core::KeyRing::from_hex(kid, &hex).map_err(to_napi_err)?);
+                }
+                if let Some(fields) = p.redact_fields {
+                    cfg.redaction = Some(forkstep_core::RedactionPolicy::from_fields(fields));
+                }
             }
         }
         let backend = if store_uri == "memory://" || store_uri == ":memory:" {
@@ -213,6 +265,37 @@ impl NativeRunner {
     #[napi]
     pub async fn list_runs(&self) -> napi::Result<Vec<String>> {
         self.runner.list_runs().await.map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_due_runs(&self, limit: Option<u32>) -> napi::Result<Vec<String>> {
+        self.runner
+            .list_due_runs(limit.unwrap_or(100) as usize)
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn cancel(&self, run_id: String, reason: Option<String>) -> napi::Result<()> {
+        self.runner
+            .cancel(&run_id, reason.as_deref())
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn delete_run(&self, run_id: String, force: Option<bool>) -> napi::Result<()> {
+        self.runner
+            .delete(&run_id, force.unwrap_or(false))
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn gc_blobs(&self) -> napi::Result<String> {
+        let report = self.runner.gc_blobs().await.map_err(to_napi_err)?;
+        serde_json::to_string(&report)
+            .map_err(|e| napi::Error::from_reason(format!("ERR_STORAGE::{e}")))
     }
 }
 
@@ -348,5 +431,62 @@ impl NativeSession {
         s.finish_err(&error_code, &message)
             .await
             .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn version(
+        &self,
+        change_id: String,
+        min_supported: u32,
+        max_supported: u32,
+    ) -> napi::Result<u32> {
+        let mut s = self.session.lock().await;
+        s.version(&change_id, min_supported, max_supported)
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn begin_parallel_group(&self, group_name: String) -> napi::Result<String> {
+        let mut s = self.session.lock().await;
+        Ok(s.begin_parallel_group(&group_name))
+    }
+
+    #[napi]
+    pub async fn begin_parallel_branch(
+        &self,
+        group_key: String,
+        branch_name: String,
+    ) -> napi::Result<String> {
+        let mut s = self.session.lock().await;
+        match s
+            .begin_parallel_branch(&group_key, &branch_name)
+            .await
+            .map_err(to_napi_err)?
+        {
+            StepDecision::Replay {
+                step_key,
+                payload_cbor,
+            } => Ok(serde_json::json!({
+                "action": "replay",
+                "step_key": step_key,
+                "payload_b64": B64.encode(payload_cbor),
+            })
+            .to_string()),
+            StepDecision::Execute { step_key, seq } => Ok(serde_json::json!({
+                "action": "execute",
+                "step_key": step_key,
+                "seq": seq,
+                "started_at_ms": s.clock().now_ms(),
+            })
+            .to_string()),
+        }
+    }
+
+    #[napi]
+    pub async fn finish_parallel_group(&self, group_key: String) -> napi::Result<()> {
+        let mut s = self.session.lock().await;
+        s.finish_parallel_group(&group_key);
+        Ok(())
     }
 }

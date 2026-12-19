@@ -57,6 +57,14 @@ char* fs_runner_fork(FsRunner* runner, const char* source_run_id, const char* op
 char* fs_runner_signal(FsRunner* runner, const char* run_id, const char* signal_name, const char* payload_b64);
 char* fs_runner_inspect(FsRunner* runner, const char* run_id);
 char* fs_runner_list_runs(FsRunner* runner);
+char* fs_runner_list_due_runs(FsRunner* runner, uint64_t limit);
+char* fs_runner_cancel(FsRunner* runner, const char* run_id, const char* reason);
+char* fs_runner_delete(FsRunner* runner, const char* run_id, int force);
+char* fs_runner_gc_blobs(FsRunner* runner);
+char* fs_session_version(FsSession* session, const char* change_id, uint32_t min_supported, uint32_t max_supported);
+char* fs_session_begin_parallel_group(FsSession* session, const char* group_name);
+char* fs_session_begin_parallel_branch(FsSession* session, const char* group_key, const char* branch_name);
+char* fs_session_finish_parallel_group(FsSession* session, const char* group_key);
 
 #ifdef __cplusplus
 }

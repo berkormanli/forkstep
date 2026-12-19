@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use forkstep_core::{
-    decode_blob, decode_event, encode_blob, encode_event, from_cbor, to_canonical_cbor,
-    EventKind, EventMetrics, EventPayload, ForkstepError, Result, RunHead, RunLease, RunStatus,
-    StepErrorRecord, StepEvent,
+    decode_blob, decode_event, decrypt_payload, encode_blob, encode_event, encrypt_payload,
+    from_cbor, redact_payload_bytes, to_canonical_cbor, EventKind, EventMetrics, EventPayload,
+    ForkstepError, KeyRing, Result, RunHead, RunLease, RunStatus, StepErrorRecord, StepEvent,
 };
 use forkstep_store::TapeStore;
 
@@ -106,6 +106,7 @@ fn is_cursor_event(kind: EventKind) -> bool {
             | EventKind::ClockRead
             | EventKind::RngSeed
             | EventKind::SignalWaiting
+            | EventKind::VersionMarker
     )
 }
 
@@ -123,6 +124,7 @@ pub struct RunSession<S: TapeStore> {
     step_occurrences: BTreeMap<String, u64>,
     signal_queues: BTreeMap<String, VecDeque<Vec<u8>>>,
     overrides: BTreeMap<String, ResolvedOverride>,
+    parallel_cache: BTreeMap<String, BTreeMap<String, StepEvent>>,
     pending_metrics: BTreeMap<String, f64>,
     released: bool,
 }
@@ -138,6 +140,12 @@ impl<S: TapeStore> RunSession<S> {
         let now = clock.now_ms();
         let (mut head, etag, resolved_events) = match store.get_head(run_id).await? {
             Some((existing, _)) => {
+                if existing.status == RunStatus::Cancelled {
+                    return Err(ForkstepError::RunCancelled {
+                        run_id: run_id.to_string(),
+                        reason: None,
+                    });
+                }
                 // Check existing unexpired lease before resolving full history
                 if let Some(lease) = &existing.lease {
                     if lease.owner_id != config.worker_id && lease.expires_at_ms > now {
@@ -146,6 +154,9 @@ impl<S: TapeStore> RunSession<S> {
                             owner: lease.owner_id.clone(),
                         });
                     }
+                }
+                if let Some(prev_wake) = existing.wake_at_ms {
+                    let _ = store.delete_wake_entry(prev_wake, run_id).await;
                 }
                 let (h, e, _links, evs) = resolve_ancestry_events(&*store, run_id).await?;
                 (h, e, evs)
@@ -169,14 +180,16 @@ impl<S: TapeStore> RunSession<S> {
                     step_occurrences: BTreeMap::new(),
                     signal_queues: BTreeMap::new(),
                     overrides: BTreeMap::new(),
+                    parallel_cache: BTreeMap::new(),
                     pending_metrics: BTreeMap::new(),
                     released: false,
                 });
             }
         };
 
-        // Acquire/renew lease via CAS
+        // Acquire/renew lease via CAS and clear any prior wake deadline
         head.status = RunStatus::Running;
+        head.wake_at_ms = None;
         head.lease = Some(RunLease {
             owner_id: config.worker_id.clone(),
             expires_at_ms: now + config.lease_ttl_ms,
@@ -199,7 +212,14 @@ impl<S: TapeStore> RunSession<S> {
             if re.event.kind == EventKind::SignalReceived {
                 if let Some(sig_name) = &re.event.signal_name {
                     if let Some(payload) = &re.event.payload {
-                        let bytes = load_payload_bytes(&*store, payload).await?;
+                        let bytes = load_payload_bytes(
+                            &*store,
+                            payload,
+                            config.encryption.as_ref(),
+                            &re.source_run_id,
+                            &re.event.step_key,
+                        )
+                        .await?;
                         signal_queues
                             .entry(sig_name.clone())
                             .or_default()
@@ -220,8 +240,6 @@ impl<S: TapeStore> RunSession<S> {
         }
 
         let start_seq = own_max_seq + 1;
-        // Ensure forked runs never collide with parent sequence numbers if they share visual seq,
-        // while keeping own tape strictly monotonic starting at parent.fork_seq + 1.
         let next_seq = match &head.parent {
             Some(p) if own_max_seq == 0 => p.fork_seq + 1,
             _ => start_seq,
@@ -239,6 +257,7 @@ impl<S: TapeStore> RunSession<S> {
             step_occurrences: BTreeMap::new(),
             signal_queues,
             overrides,
+            parallel_cache: BTreeMap::new(),
             pending_metrics: BTreeMap::new(),
             released: false,
         })
@@ -288,15 +307,34 @@ impl<S: TapeStore> RunSession<S> {
         Ok(())
     }
 
-    async fn store_payload(&self, raw_cbor: Vec<u8>) -> Result<EventPayload> {
-        if raw_cbor.len() > self.config.inline_threshold_bytes {
-            let (hash, compressed) = encode_blob(&raw_cbor)?;
-            let raw_len = raw_cbor.len() as u64;
+    async fn store_payload(&self, step_key: &str, raw_bytes: Vec<u8>, nonce_seed: u64) -> Result<EventPayload> {
+        let mut processed = if let Some(policy) = &self.config.redaction {
+            redact_payload_bytes(&raw_bytes, policy)
+        } else {
+            raw_bytes
+        };
+        if let Some(keyring) = &self.config.encryption {
+            processed = encrypt_payload(keyring, &self.head.run_id, step_key, &processed, nonce_seed)?;
+        }
+        if processed.len() > self.config.inline_threshold_bytes {
+            let (hash, compressed) = encode_blob(&processed)?;
+            let raw_len = processed.len() as u64;
             self.store.put_blob(&hash, raw_len, compressed).await?;
             Ok(EventPayload::BlobRef { hash, raw_len })
         } else {
-            Ok(EventPayload::InlineCbor { bytes: raw_cbor })
+            Ok(EventPayload::InlineCbor { bytes: processed })
         }
+    }
+
+    async fn read_payload(&self, payload: &EventPayload, step_key: &str) -> Result<Vec<u8>> {
+        load_payload_bytes(
+            &*self.store,
+            payload,
+            self.config.encryption.as_ref(),
+            &self.head.run_id,
+            step_key,
+        )
+        .await
     }
 
     /// Check whether `name` hits the replay tape, a fork override, or must execute live.
@@ -305,7 +343,7 @@ impl<S: TapeStore> RunSession<S> {
 
         // Fork override injection takes priority over history when not yet committed on this branch
         if let Some(ov) = self.overrides.remove(&step_key) {
-            let raw_bytes = load_payload_bytes(&*self.store, &ov.payload).await?;
+            let raw_bytes = self.read_payload(&ov.payload, &step_key).await?;
             let now = self.clock.now_ms();
             let seq = self.take_seq();
             let ev = StepEvent {
@@ -344,7 +382,7 @@ impl<S: TapeStore> RunSession<S> {
                 let payload = expected.payload.clone().unwrap_or(EventPayload::InlineCbor {
                     bytes: Vec::new(),
                 });
-                let bytes = load_payload_bytes(&*self.store, &payload).await?;
+                let bytes = self.read_payload(&payload, &step_key).await?;
                 self.cursor += 1;
                 return Ok(StepDecision::Replay {
                     step_key,
@@ -369,6 +407,150 @@ impl<S: TapeStore> RunSession<S> {
 
         let seq = self.take_seq();
         Ok(StepDecision::Execute { step_key, seq })
+    }
+
+    /// Begin an order-independent parallel step group (`<group_name>#<occ>`).
+    /// Collects all previously committed branches belonging to this group from the replay tape.
+    pub fn begin_parallel_group(&mut self, group_name: &str) -> String {
+        let group_key = self.next_step_key(group_name);
+        let prefix = format!("{group_key}/");
+        let mut cached = BTreeMap::new();
+        for ev in &self.replay_history[self.cursor..] {
+            if ev.kind == EventKind::StepCompleted && ev.step_key.starts_with(&prefix) {
+                cached.insert(ev.step_key.clone(), ev.clone());
+            }
+        }
+        self.parallel_cache.insert(group_key.clone(), cached);
+        group_key
+    }
+
+    /// Begin one branch inside a parallel group. Replays regardless of original completion order.
+    pub async fn begin_parallel_branch(
+        &mut self,
+        group_key: &str,
+        branch_name: &str,
+    ) -> Result<StepDecision> {
+        let step_key = format!("{group_key}/{branch_name}");
+        if let Some(ov) = self.overrides.remove(&step_key) {
+            let raw_bytes = self.read_payload(&ov.payload, &step_key).await?;
+            let now = self.clock.now_ms();
+            let seq = self.take_seq();
+            let ev = StepEvent {
+                seq,
+                step_key: step_key.clone(),
+                kind: EventKind::StepCompleted,
+                attempt: 1,
+                started_at_ms: now,
+                finished_at_ms: now,
+                input_hash: Some("override".to_string()),
+                payload: Some(ov.payload),
+                error: None,
+                wake_at_ms: None,
+                signal_name: None,
+                metrics: EventMetrics::default(),
+            };
+            self.persist_event(&ev).await?;
+            return Ok(StepDecision::Replay {
+                step_key,
+                payload_cbor: raw_bytes,
+            });
+        }
+        if let Some(group_map) = self.parallel_cache.get(group_key) {
+            if let Some(ev) = group_map.get(&step_key).cloned() {
+                let payload = ev.payload.unwrap_or(EventPayload::InlineCbor { bytes: Vec::new() });
+                let bytes = self.read_payload(&payload, &step_key).await?;
+                return Ok(StepDecision::Replay {
+                    step_key,
+                    payload_cbor: bytes,
+                });
+            }
+        }
+        let seq = self.take_seq();
+        Ok(StepDecision::Execute { step_key, seq })
+    }
+
+    /// Finish a parallel group and advance the replay cursor past all consumed group events.
+    pub fn finish_parallel_group(&mut self, group_key: &str) {
+        let prefix = format!("{group_key}/");
+        while self.cursor < self.replay_history.len()
+            && self.replay_history[self.cursor].kind == EventKind::StepCompleted
+            && self.replay_history[self.cursor].step_key.starts_with(&prefix)
+        {
+            self.cursor += 1;
+        }
+        self.parallel_cache.remove(group_key);
+    }
+
+    /// Safe workflow versioning helper (`ctx.version(change_id, min_supported, max_supported)`).
+    /// Returns `0` without consuming cursor when replaying legacy tapes created before this marker.
+    pub async fn version(
+        &mut self,
+        change_id: &str,
+        min_supported: u32,
+        max_supported: u32,
+    ) -> Result<u32> {
+        if min_supported > max_supported {
+            return Err(ForkstepError::InvalidArgument(
+                "version min_supported cannot exceed max_supported".into(),
+            ));
+        }
+        let step_key = self.next_step_key(&format!("__version:{change_id}"));
+
+        if self.cursor < self.replay_history.len() {
+            let expected = &self.replay_history[self.cursor];
+            if expected.kind == EventKind::VersionMarker && expected.step_key == step_key {
+                let recorded: u32 = match &expected.payload {
+                    Some(p) => {
+                        let bytes = self.read_payload(p, &step_key).await?;
+                        from_cbor(&bytes)?
+                    }
+                    None => {
+                        return Err(ForkstepError::CorruptTape(
+                            "version_marker missing payload".into(),
+                        ))
+                    }
+                };
+                if recorded < min_supported || recorded > max_supported {
+                    return Err(ForkstepError::NonDeterminism {
+                        expected: format!("{step_key}=[{min_supported}..={max_supported}]"),
+                        actual: format!("{step_key}={recorded}"),
+                        cursor: self.cursor,
+                    });
+                }
+                self.cursor += 1;
+                return Ok(recorded);
+            }
+            // Legacy tape without this version marker: treat as version 0 if supported!
+            if min_supported == 0 {
+                return Ok(0);
+            }
+            return Err(ForkstepError::NonDeterminism {
+                expected: expected.step_key.clone(),
+                actual: step_key,
+                cursor: self.cursor,
+            });
+        }
+
+        let now = self.clock.now_ms();
+        let seq = self.take_seq();
+        let raw = to_canonical_cbor(&max_supported)?;
+        let payload = self.store_payload(&step_key, raw, seq).await?;
+        let ev = StepEvent {
+            seq,
+            step_key,
+            kind: EventKind::VersionMarker,
+            attempt: 1,
+            started_at_ms: now,
+            finished_at_ms: now,
+            input_hash: None,
+            payload: Some(payload),
+            error: None,
+            wake_at_ms: None,
+            signal_name: None,
+            metrics: EventMetrics::default(),
+        };
+        self.persist_event(&ev).await?;
+        Ok(max_supported)
     }
 
     /// Record optional `step_started` marker prior to side-effect execution.
@@ -403,7 +585,7 @@ impl<S: TapeStore> RunSession<S> {
         input_hash: Option<String>,
     ) -> Result<()> {
         let finished_at_ms = self.clock.now_ms();
-        let payload = self.store_payload(raw_cbor).await?;
+        let payload = self.store_payload(step_key, raw_cbor, seq).await?;
         let duration_ms = finished_at_ms.saturating_sub(started_at_ms).max(0) as u64;
         let ev = StepEvent {
             seq,
@@ -484,7 +666,7 @@ impl<S: TapeStore> RunSession<S> {
             let expected = &self.replay_history[self.cursor];
             if expected.step_key == step_key && expected.kind == EventKind::ClockRead {
                 let bytes = match &expected.payload {
-                    Some(p) => load_payload_bytes(&*self.store, p).await?,
+                    Some(p) => self.read_payload(p, &step_key).await?,
                     None => {
                         return Err(ForkstepError::CorruptTape(
                             "clock_read event missing payload".into(),
@@ -532,7 +714,7 @@ impl<S: TapeStore> RunSession<S> {
             let expected = &self.replay_history[self.cursor];
             if expected.step_key == step_key && expected.kind == EventKind::RngSeed {
                 let bytes = match &expected.payload {
-                    Some(p) => load_payload_bytes(&*self.store, p).await?,
+                    Some(p) => self.read_payload(p, &step_key).await?,
                     None => {
                         return Err(ForkstepError::CorruptTape(
                             "rng_seed event missing payload".into(),
@@ -587,7 +769,7 @@ impl<S: TapeStore> RunSession<S> {
                     self.cursor += 1;
                     return Ok(());
                 }
-                self.suspend().await?;
+                self.suspend(Some(wake_at)).await?;
                 return Err(ForkstepError::RunSuspended {
                     run_id: self.head.run_id.clone(),
                     step_key,
@@ -628,7 +810,7 @@ impl<S: TapeStore> RunSession<S> {
             return Ok(());
         }
 
-        self.suspend().await?;
+        self.suspend(Some(wake_at_ms)).await?;
         Err(ForkstepError::RunSuspended {
             run_id: self.head.run_id.clone(),
             step_key,
@@ -639,20 +821,24 @@ impl<S: TapeStore> RunSession<S> {
     }
 
     /// Durable external signal wait (`ctx.waitForSignal(name, timeoutMs?)`).
+    /// Enforces `timeout_ms` deadlines by persisting `wake_at_ms`, registering in the wake index,
+    /// and returning `ERR_SIGNAL_TIMEOUT` once `now >= deadline_ms` without a delivered signal.
     pub async fn wait_for_signal(
         &mut self,
         signal_name: &str,
-        _timeout_ms: Option<u64>,
+        timeout_ms: Option<u64>,
     ) -> Result<Vec<u8>> {
         let step_key = self.next_step_key(signal_name);
         let now = self.clock.now_ms();
 
         // Check whether we already have a recorded `signal_waiting` cursor entry
         let mut already_waiting = false;
+        let mut deadline_ms: Option<i64> = None;
         if self.cursor < self.replay_history.len() {
             let expected = &self.replay_history[self.cursor];
             if expected.step_key == step_key && expected.kind == EventKind::SignalWaiting {
                 already_waiting = true;
+                deadline_ms = expected.wake_at_ms;
                 self.cursor += 1;
             } else if self.config.replay_mode == ReplayMode::Strict {
                 return Err(ForkstepError::NonDeterminism {
@@ -668,11 +854,28 @@ impl<S: TapeStore> RunSession<S> {
         // If a signal payload was already delivered, consume and return it immediately!
         if let Some(queue) = self.signal_queues.get_mut(signal_name) {
             if let Some(payload) = queue.pop_front() {
+                if let Some(dl) = deadline_ms {
+                    let _ = self.store.delete_wake_entry(dl, &self.head.run_id).await;
+                }
                 return Ok(payload);
             }
         }
 
+        // Enforce deadline when already waiting
+        if let Some(dl) = deadline_ms {
+            if now >= dl {
+                let _ = self.store.delete_wake_entry(dl, &self.head.run_id).await;
+                return Err(ForkstepError::SignalTimeout {
+                    run_id: self.head.run_id.clone(),
+                    signal_name: signal_name.to_string(),
+                    deadline_ms: dl,
+                });
+            }
+        }
+
         if !already_waiting {
+            let dl = timeout_ms.map(|ms| now + ms as i64);
+            deadline_ms = dl;
             let seq = self.take_seq();
             let ev = StepEvent {
                 seq,
@@ -684,29 +887,42 @@ impl<S: TapeStore> RunSession<S> {
                 input_hash: None,
                 payload: None,
                 error: None,
-                wake_at_ms: None,
+                wake_at_ms: dl,
                 signal_name: Some(signal_name.to_string()),
                 metrics: EventMetrics::default(),
             };
             self.persist_event(&ev).await?;
+            if let Some(d) = dl {
+                if now >= d {
+                    return Err(ForkstepError::SignalTimeout {
+                        run_id: self.head.run_id.clone(),
+                        signal_name: signal_name.to_string(),
+                        deadline_ms: d,
+                    });
+                }
+            }
         }
 
-        self.suspend().await?;
+        self.suspend(deadline_ms).await?;
         Err(ForkstepError::RunSuspended {
             run_id: self.head.run_id.clone(),
             step_key,
             reason: format!("waiting for signal `{signal_name}`"),
-            wake_at_ms: None,
+            wake_at_ms: deadline_ms,
             signal_name: Some(signal_name.to_string()),
         })
     }
 
-    async fn suspend(&mut self) -> Result<()> {
+    async fn suspend(&mut self, wake_at_ms: Option<i64>) -> Result<()> {
         let now = self.clock.now_ms();
         self.head.status = RunStatus::Suspended;
         self.head.lease = None;
+        self.head.wake_at_ms = wake_at_ms;
         self.head.updated_at_ms = now;
         self.etag = self.store.put_head_cas(&self.head, Some(&self.etag)).await?;
+        if let Some(w) = wake_at_ms {
+            self.store.put_wake_entry(w, &self.head.run_id).await?;
+        }
         self.released = true;
         Ok(())
     }
@@ -811,14 +1027,22 @@ impl<S: TapeStore> RunSession<S> {
 pub(crate) async fn load_payload_bytes<S: TapeStore>(
     store: &S,
     payload: &EventPayload,
+    encryption: Option<&KeyRing>,
+    run_id: &str,
+    step_key: &str,
 ) -> Result<Vec<u8>> {
-    match payload {
-        EventPayload::InlineCbor { bytes } => Ok(bytes.clone()),
+    let raw = match payload {
+        EventPayload::InlineCbor { bytes } => bytes.clone(),
         EventPayload::BlobRef { hash, .. } => {
             let compressed = store.get_blob(hash).await?.ok_or_else(|| {
                 ForkstepError::CorruptTape(format!("missing blob `{hash}` referenced by tape"))
             })?;
-            decode_blob(hash, &compressed)
+            decode_blob(hash, &compressed)?
         }
+    };
+    if let Some(kr) = encryption {
+        decrypt_payload(kr, run_id, step_key, &raw)
+    } else {
+        Ok(raw)
     }
 }

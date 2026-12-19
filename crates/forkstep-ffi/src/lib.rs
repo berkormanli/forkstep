@@ -83,6 +83,54 @@ impl TapeStore for StoreBackend {
             StoreBackend::S3(s) => s.list_runs().await,
         }
     }
+
+    async fn put_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Sqlite(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::S3(s) => s.put_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+
+    async fn delete_wake_entry(&self, wake_at_ms: i64, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::Sqlite(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+            StoreBackend::S3(s) => s.delete_wake_entry(wake_at_ms, run_id).await,
+        }
+    }
+
+    async fn list_due_runs(&self, now_ms: i64, limit: usize) -> Result<Vec<String>> {
+        match self {
+            StoreBackend::Memory(s) => s.list_due_runs(now_ms, limit).await,
+            StoreBackend::Sqlite(s) => s.list_due_runs(now_ms, limit).await,
+            StoreBackend::S3(s) => s.list_due_runs(now_ms, limit).await,
+        }
+    }
+
+    async fn delete_run(&self, run_id: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_run(run_id).await,
+            StoreBackend::Sqlite(s) => s.delete_run(run_id).await,
+            StoreBackend::S3(s) => s.delete_run(run_id).await,
+        }
+    }
+
+    async fn list_blobs(&self) -> Result<Vec<String>> {
+        match self {
+            StoreBackend::Memory(s) => s.list_blobs().await,
+            StoreBackend::Sqlite(s) => s.list_blobs().await,
+            StoreBackend::S3(s) => s.list_blobs().await,
+        }
+    }
+
+    async fn delete_blob(&self, hash: &str) -> Result<()> {
+        match self {
+            StoreBackend::Memory(s) => s.delete_blob(hash).await,
+            StoreBackend::Sqlite(s) => s.delete_blob(hash).await,
+            StoreBackend::S3(s) => s.delete_blob(hash).await,
+        }
+    }
 }
 
 pub struct FsRunner {
@@ -103,6 +151,9 @@ struct PartialConfig {
     replay_mode: Option<ReplayMode>,
     compress_events: Option<bool>,
     worker_id: Option<String>,
+    encryption_key_hex: Option<String>,
+    encryption_key_id: Option<String>,
+    redact_fields: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +215,15 @@ pub extern "C" fn fs_runner_new(store_uri: *const c_char, config_json: *const c_
                     if let Some(v) = p.replay_mode { cfg.replay_mode = v; }
                     if let Some(v) = p.compress_events { cfg.compress_events = v; }
                     if let Some(v) = p.worker_id { cfg.worker_id = v; }
+                    if let Some(hex) = p.encryption_key_hex {
+                        let kid = p.encryption_key_id.unwrap_or_else(|| "default".into());
+                        if let Ok(kr) = forkstep_core::KeyRing::from_hex(kid, &hex) {
+                            cfg.encryption = Some(kr);
+                        }
+                    }
+                    if let Some(fields) = p.redact_fields {
+                        cfg.redaction = Some(forkstep_core::RedactionPolicy::from_fields(fields));
+                    }
                 }
             }
         }
@@ -529,4 +589,143 @@ pub extern "C" fn fs_runner_list_runs(runner: *mut FsRunner) -> *mut c_char {
         Ok(runs) => to_c_json(serde_json::json!({ "ok": true, "runs": runs })),
         Err(e) => err_json(&e),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_runner_list_due_runs(runner: *mut FsRunner, limit: u64) -> *mut c_char {
+    if runner.is_null() {
+        return err_json(&ForkstepError::InvalidArgument("null runner".into()));
+    }
+    let r = unsafe { &*runner };
+    match r.rt.block_on(r.runner.list_due_runs(limit.max(1) as usize)) {
+        Ok(runs) => to_c_json(serde_json::json!({ "ok": true, "runs": runs })),
+        Err(e) => err_json(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_runner_cancel(
+    runner: *mut FsRunner,
+    run_id: *const c_char,
+    reason: *const c_char,
+) -> *mut c_char {
+    if runner.is_null() {
+        return err_json(&ForkstepError::InvalidArgument("null runner".into()));
+    }
+    let r = unsafe { &*runner };
+    let rid = match cstr_to_str(run_id) { Ok(v) => v, Err(e) => return err_json(&e) };
+    let rsn = if reason.is_null() {
+        None
+    } else {
+        cstr_to_str(reason).ok().filter(|s| !s.is_empty())
+    };
+    match r.rt.block_on(r.runner.cancel(rid, rsn)) {
+        Ok(()) => to_c_json(serde_json::json!({ "ok": true })),
+        Err(e) => err_json(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_runner_delete(
+    runner: *mut FsRunner,
+    run_id: *const c_char,
+    force: c_int,
+) -> *mut c_char {
+    if runner.is_null() {
+        return err_json(&ForkstepError::InvalidArgument("null runner".into()));
+    }
+    let r = unsafe { &*runner };
+    let rid = match cstr_to_str(run_id) { Ok(v) => v, Err(e) => return err_json(&e) };
+    match r.rt.block_on(r.runner.delete(rid, force != 0)) {
+        Ok(()) => to_c_json(serde_json::json!({ "ok": true })),
+        Err(e) => err_json(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_runner_gc_blobs(runner: *mut FsRunner) -> *mut c_char {
+    if runner.is_null() {
+        return err_json(&ForkstepError::InvalidArgument("null runner".into()));
+    }
+    let r = unsafe { &*runner };
+    match r.rt.block_on(r.runner.gc_blobs()) {
+        Ok(report) => to_c_json(serde_json::json!({ "ok": true, "report": report })),
+        Err(e) => err_json(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_session_version(
+    session: *mut FsSession,
+    change_id: *const c_char,
+    min_supported: u32,
+    max_supported: u32,
+) -> *mut c_char {
+    if session.is_null() {
+        return err_json(&ForkstepError::InvalidArgument("null session".into()));
+    }
+    let s = unsafe { &mut *session };
+    let cid = match cstr_to_str(change_id) { Ok(v) => v, Err(e) => return err_json(&e) };
+    match s.rt.block_on(s.session.version(cid, min_supported, max_supported)) {
+        Ok(v) => to_c_json(serde_json::json!({ "ok": true, "value": v })),
+        Err(e) => err_json(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_session_begin_parallel_group(
+    session: *mut FsSession,
+    group_name: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return err_json(&ForkstepError::InvalidArgument("null session".into()));
+    }
+    let s = unsafe { &mut *session };
+    let gn = match cstr_to_str(group_name) { Ok(v) => v, Err(e) => return err_json(&e) };
+    let gkey = s.session.begin_parallel_group(gn);
+    to_c_json(serde_json::json!({ "ok": true, "group_key": gkey }))
+}
+
+#[no_mangle]
+pub extern "C" fn fs_session_begin_parallel_branch(
+    session: *mut FsSession,
+    group_key: *const c_char,
+    branch_name: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return err_json(&ForkstepError::InvalidArgument("null session".into()));
+    }
+    let s = unsafe { &mut *session };
+    let gk = match cstr_to_str(group_key) { Ok(v) => v, Err(e) => return err_json(&e) };
+    let bn = match cstr_to_str(branch_name) { Ok(v) => v, Err(e) => return err_json(&e) };
+    match s.rt.block_on(s.session.begin_parallel_branch(gk, bn)) {
+        Ok(StepDecision::Replay { step_key, payload_cbor }) => to_c_json(serde_json::json!({
+            "ok": true,
+            "action": "replay",
+            "step_key": step_key,
+            "payload_b64": B64.encode(payload_cbor),
+        })),
+        Ok(StepDecision::Execute { step_key, seq }) => to_c_json(serde_json::json!({
+            "ok": true,
+            "action": "execute",
+            "step_key": step_key,
+            "seq": seq,
+            "started_at_ms": s.session.clock().now_ms(),
+        })),
+        Err(e) => err_json(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_session_finish_parallel_group(
+    session: *mut FsSession,
+    group_key: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return err_json(&ForkstepError::InvalidArgument("null session".into()));
+    }
+    let s = unsafe { &mut *session };
+    let gk = match cstr_to_str(group_key) { Ok(v) => v, Err(e) => return err_json(&e) };
+    s.session.finish_parallel_group(gk);
+    to_c_json(serde_json::json!({ "ok": true }))
 }

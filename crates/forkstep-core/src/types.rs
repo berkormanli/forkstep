@@ -12,6 +12,7 @@ pub enum RunStatus {
     Suspended,
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +39,8 @@ pub struct RunHead {
     pub latest_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<RunLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -52,6 +55,7 @@ impl RunHead {
             overrides: BTreeMap::new(),
             latest_seq: 0,
             lease: None,
+            wake_at_ms: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -71,6 +75,8 @@ pub enum EventKind {
     ClockRead,
     RunCompleted,
     RunFailed,
+    RunCancelled,
+    VersionMarker,
 }
 
 impl EventKind {
@@ -86,6 +92,8 @@ impl EventKind {
             EventKind::ClockRead => "clock_read",
             EventKind::RunCompleted => "run_completed",
             EventKind::RunFailed => "run_failed",
+            EventKind::RunCancelled => "run_cancelled",
+            EventKind::VersionMarker => "version_marker",
         }
     }
 }

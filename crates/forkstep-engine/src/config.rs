@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use forkstep_core::{DEFAULT_INLINE_THRESHOLD_BYTES, EventPayload};
+use forkstep_core::{DEFAULT_INLINE_THRESHOLD_BYTES, EventPayload, KeyRing, RedactionPolicy, RunStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +58,10 @@ pub struct RunnerConfig {
     pub replay_mode: ReplayMode,
     pub compress_events: bool,
     pub worker_id: String,
+    #[serde(skip)]
+    pub encryption: Option<KeyRing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<RedactionPolicy>,
 }
 
 impl Default for RunnerConfig {
@@ -69,8 +73,42 @@ impl Default for RunnerConfig {
             replay_mode: ReplayMode::Strict,
             compress_events: true,
             worker_id: format!("worker-{}", crate::clock::generate_id_suffix()),
+            encryption: None,
+            redaction: None,
         }
     }
+}
+
+/// Retention policy for pruning expired terminal runs safely (leaf-first).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    pub older_than_ms: i64,
+    pub statuses: Vec<RunStatus>,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            older_than_ms: 30 * 24 * 60 * 60 * 1000, // 30 days
+            statuses: vec![RunStatus::Completed, RunStatus::Failed, RunStatus::Cancelled],
+        }
+    }
+}
+
+/// Summary returned by `Runner::prune_runs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub scanned_runs: usize,
+    pub deleted_runs: Vec<String>,
+    pub skipped_with_children: Vec<String>,
+}
+
+/// Summary returned by `Runner::gc_blobs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub scanned_blobs: usize,
+    pub retained_blobs: usize,
+    pub deleted_blobs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
